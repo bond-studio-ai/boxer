@@ -4,9 +4,8 @@ permissions:
   contents: read
 jobs:
   contract:
-    runs-on: runs-on=${{ github.run_id }}/runner=1cpu-linux-arm64/ram=4+8/private=true/extras=s3-cache
+    runs-on: spotlane=${{ github.run_id }}/cloud=gcp/region=us-west1/cpu=2/ram=8/arch=x64/image=ubuntu24-full-x64/spot=disabled
     steps:
-      - uses: runs-on/action@v2
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
