@@ -27,7 +27,7 @@ permissions:
 jobs:
   build:
     if: github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && vars.ENABLE_BOXER_GCP_IMAGE_BUILD == 'true')
-    runs-on: spotlane=${{ github.run_id }}/cloud=gcp/region=us-west1/cpu=8/ram=32/arch=x64/image=ubuntu24-full-x64/spot=disabled/disk=100
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6

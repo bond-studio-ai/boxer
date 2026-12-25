@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   contract:
-    runs-on: spotlane=${{ github.run_id }}/cloud=gcp/region=us-west1/cpu=2/ram=8/arch=x64/image=ubuntu24-full-x64/spot=disabled
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
