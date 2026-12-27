@@ -54,7 +54,7 @@ def _args(request, scratch):
     ]
 
 
-def execute(request, bucket, scratch, timeout, gpu_name):
+def execute(request, bucket, scratch, timeout, gpu_name, attempt=None):
     job = validate(request)
     started = time.monotonic()
     timings = {}
@@ -78,6 +78,9 @@ def execute(request, bucket, scratch, timeout, gpu_name):
         "gpu": gpu_name,
     }
     phase = time.monotonic()
+    prefix = f"outputs/{job}"
+    if attempt is not None:
+        prefix += f"/{attempt}"
     for key, (filename, required) in OUTPUT_FILES.items():
         path = output / filename
         if not path.is_file():
@@ -85,7 +88,7 @@ def execute(request, bucket, scratch, timeout, gpu_name):
                 raise ValueError(f"Missing required Boxer artifact: {filename}")
             result[key] = None
             continue
-        remote = f"outputs/{job}/{filename}"
+        remote = f"{prefix}/{filename}"
         bucket.blob(remote).upload_from_filename(
             str(path), if_generation_match=0, timeout=120
         )
@@ -96,7 +99,7 @@ def execute(request, bucket, scratch, timeout, gpu_name):
     return result
 
 
-def child_main(request_path, scratch_path, timeout):
+def child_main(request_path, scratch_path, timeout, attempt=None):
     import torch
     from google.cloud import storage
 
@@ -110,9 +113,11 @@ def child_main(request_path, scratch_path, timeout):
         Path(scratch_path),
         timeout,
         torch.cuda.get_device_name(0),
+        attempt,
     )
     (Path(scratch_path) / "result.json").write_text(json.dumps(result))
 
 
 if __name__ == "__main__":
-    child_main(sys.argv[1], sys.argv[2], float(sys.argv[3]))
+    generation = int(sys.argv[4]) if len(sys.argv) > 4 else None
+    child_main(sys.argv[1], sys.argv[2], float(sys.argv[3]), generation)
