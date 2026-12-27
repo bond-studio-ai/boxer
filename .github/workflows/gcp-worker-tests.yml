@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m unittest tests.test_gcp_worker
       - uses: astral-sh/setup-uv@v8.2.0
+      - run: uv run --no-project --with-requirements gcp_worker/requirements.txt python -m unittest tests.test_gcp_worker
       - run: uvx ruff check gcp_worker tests/test_gcp_worker.py
       - run: uvx ruff format --check gcp_worker tests/test_gcp_worker.py

@@ -16,9 +16,22 @@ four objects must be exactly:
 
 Submit `requests/<job>.json` only after all inputs exist. Results are written
 under `outputs/<job>/` and the terminal envelope is `results/<job>.json`.
-Claims are immutable, so a crashed worker requires inspection before a new job
-ID is submitted. The worker accepts Pub/Sub delivery through
-`BOXER_REPLAY_SUBSCRIPTION` and otherwise polls the isolated bucket.
+Read artifact paths from that envelope. A recovered attempt writes under
+`outputs/<job>/<claim-generation>/` so files from a partial upload cannot
+block a retry or become part of a later attempt.
+
+The worker accepts Pub/Sub delivery through `BOXER_REPLAY_SUBSCRIPTION` and
+otherwise polls the isolated bucket. A live claim keeps its request eligible
+for redelivery. When the execution deadline and five-minute publication grace
+expire, a worker can replace the claim only if its generation still matches.
+Older claims with only `claimedAt` allow up to an hour of execution, capped by
+the request deadline, plus the same grace period.
+
+Completion replaces the owned claim with the outcome before publishing the
+terminal envelope. If publication is interrupted, redelivery can finish it
+without running inference again. Invalid requests are logged and skipped.
+Transient errors leave the request available for retry. Use a new ID for a
+new request and keep all inputs immutable for the life of a job.
 
 The image pins public model revision
 `bfba91291fb3f137c18eb6e45362eeda827eac7b` and verifies SHA-256 for all three
