@@ -1,11 +1,12 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from google.api_core.exceptions import NotFound, PreconditionFailed
+from google.api_core.exceptions import NotFound, PreconditionFailed, ServiceUnavailable
 
 from gcp_worker.__main__ import (
     _notification_blob,
@@ -109,6 +110,25 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(result["spatiallmBboxesPath"], uploads[0])
                 self.assertEqual(result["boxes3dPath"], uploads[1])
 
+    @patch("gcp_worker.execute.subprocess.run")
+    def test_invalid_cli_input_is_terminal(self, run):
+        run.side_effect = subprocess.CalledProcessError(os.EX_DATAERR, ["boxer"])
+        with tempfile.TemporaryDirectory() as directory:
+            result = execute(request(), Mock(), Path(directory), 60, "test-gpu")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "invalid_input")
+
+    def test_input_download_error_is_retryable(self):
+        bucket = Mock()
+        bucket.blob.return_value.download_to_filename.side_effect = ServiceUnavailable(
+            "retry"
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            self.assertRaises(ServiceUnavailable),
+        ):
+            execute(request(), bucket, Path(directory), 60, "test-gpu")
+
 
 class MailboxTests(unittest.TestCase):
     def setUp(self):
@@ -161,6 +181,31 @@ class MailboxTests(unittest.TestCase):
         self.message.ack.assert_not_called()
         self.claim.upload_from_string.assert_not_called()
         self.blob.delete.assert_not_called()
+
+    def test_child_failure_nacks_without_committing_and_releases_owned_claim(self):
+        for return_code in (1, -9):
+            with self.subTest(return_code=return_code):
+                self.claim.reset_mock()
+                self.message.reset_mock()
+                failure = subprocess.CalledProcessError(return_code, ["boxer"])
+                with (
+                    patch("gcp_worker.__main__._run_child", side_effect=failure),
+                    self.assertLogs("gcp_worker.__main__", level="ERROR"),
+                ):
+                    handle_notification(self.message, self.bucket, 60)
+
+                self.message.nack.assert_called_once()
+                self.message.ack.assert_not_called()
+                self.result.upload_from_string.assert_not_called()
+                self.blob.delete.assert_not_called()
+                _, release = self.claim.upload_from_string.call_args_list
+                state = json.loads(release.args[0])
+                self.assertEqual(state, {"claimedAt": 10000, "leaseUntil": 0})
+                self.assertEqual(release.kwargs["if_generation_match"], 22)
+
+        self.prior(state)
+        self.assertTrue(process(self.blob, self.bucket, 60, self.run))
+        self.run.assert_called_once_with(request(), 60, 22)
 
     def test_only_one_worker_can_take_over_an_expired_lease(self):
         self.prior({"claimedAt": 9000, "leaseUntil": 9999})

@@ -35,7 +35,7 @@ def _run_child(command, timeout):
 
 def _run_replay(request, remaining, attempt):
     job = request["jobId"]
-    result = {"version": 1, "jobId": job, "status": "failed", "error": "worker_failed"}
+    result = {"version": 1, "jobId": job, "status": "failed"}
     if remaining <= 0:
         result["error"] = "deadline_exceeded_before_start"
         return result
@@ -59,8 +59,6 @@ def _run_replay(request, remaining, attempt):
             return json.loads((scratch / "result.json").read_text())
     except subprocess.TimeoutExpired:
         result["error"] = "deadline_exceeded"
-    except Exception:
-        log.exception("Boxer replay failed: %s", job)
     return result
 
 

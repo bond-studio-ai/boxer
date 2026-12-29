@@ -8,6 +8,7 @@
 import argparse
 import os
 import re
+import sys
 import time
 
 import cv2
@@ -274,25 +275,27 @@ def main():
 
     # Create data loader
     if dataset_type == "video_ply":
-        if explicit_input:
-            loader = VideoPlyLoader(
+        video_inputs = (
+            dict(
                 video_path=args.video,
                 cloud_path=args.point_cloud,
                 pose_path=args.poses_registered,
                 arkit_pose_path=args.poses_arkit,
-                skip_frames=args.skip_n,
-                max_frames=args.max_n,
-                start_frame=args.start_n,
-                fps=args.video_fps,
             )
-        else:
+            if explicit_input
+            else {"sequence_dir": args.input}
+        )
+        try:
             loader = VideoPlyLoader(
-                sequence_dir=args.input,
+                **video_inputs,
                 skip_frames=args.skip_n,
                 max_frames=args.max_n,
                 start_frame=args.start_n,
                 fps=args.video_fps,
             )
+        except (ValueError, FileNotFoundError) as error:
+            print(f"Invalid Boxer input: {error}", file=sys.stderr)
+            raise SystemExit(os.EX_DATAERR) from error
     elif dataset_type == "scannet":
         loader = ScanNetLoader(
             scene_dir=args.input,

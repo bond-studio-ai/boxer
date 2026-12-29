@@ -30,8 +30,11 @@ the request deadline, plus the same grace period.
 Completion replaces the owned claim with the outcome before publishing the
 terminal envelope. If publication is interrupted, redelivery can finish it
 without running inference again. Invalid requests are logged and skipped.
-Transient errors leave the request available for retry. Use a new ID for a
-new request and keep all inputs immutable for the life of a job.
+Storage errors and unexpected child exits leave the request available for retry.
+The worker releases the claim it owns so a redelivery can continue immediately.
+An expired deadline or an explicit input validation failure produces a terminal
+result. Use a new ID for a new request and keep all inputs immutable for the life
+of a job.
 
 The image pins public model revision
 `bfba91291fb3f137c18eb6e45362eeda827eac7b` and verifies SHA-256 for all three

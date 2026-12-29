@@ -12,72 +12,15 @@ import numpy as np
 import torch
 
 from loaders.base_loader import BaseLoader
+from utils.ply_vertices import read_ply_vertices
 from utils.tw.obb import ObbTW
 from utils.tw.pose import PoseTW
 
 
-_PLY_DTYPES = {
-    "char": "i1",
-    "uchar": "u1",
-    "int8": "i1",
-    "uint8": "u1",
-    "short": "<i2",
-    "ushort": "<u2",
-    "int16": "<i2",
-    "uint16": "<u2",
-    "int": "<i4",
-    "uint": "<u4",
-    "int32": "<i4",
-    "uint32": "<u4",
-    "float": "<f4",
-    "float32": "<f4",
-    "double": "<f8",
-    "float64": "<f8",
-}
-
-
 def _read_binary_ply_xyz(path: str, max_points: int, seed: int = 0) -> np.ndarray:
     """Sample XYZ fields directly from a binary little-endian PLY."""
-    properties = []
-    vertex_count = None
-    with open(path, "rb") as f:
-        first = f.readline().decode("ascii").strip()
-        if first != "ply":
-            raise ValueError(f"Not a PLY file: {path}")
-        in_vertex = False
-        while True:
-            line = f.readline()
-            if not line:
-                raise ValueError(f"PLY header has no end_header: {path}")
-            text = line.decode("ascii").strip()
-            fields = text.split()
-            if fields[:2] == ["format", "binary_little_endian"]:
-                pass
-            elif fields[:2] == ["element", "vertex"]:
-                vertex_count = int(fields[2])
-                in_vertex = True
-            elif fields and fields[0] == "element":
-                in_vertex = False
-            elif in_vertex and fields and fields[0] == "property":
-                if fields[1] == "list":
-                    raise ValueError(
-                        "List properties are unsupported in the vertex element"
-                    )
-                properties.append((fields[2], _PLY_DTYPES[fields[1]]))
-            elif text == "end_header":
-                data_offset = f.tell()
-                break
-
-    if vertex_count is None or not {"x", "y", "z"}.issubset(dict(properties)):
-        raise ValueError(f"PLY vertex XYZ fields are missing: {path}")
-
-    vertices = np.memmap(
-        path,
-        dtype=np.dtype(properties),
-        mode="r",
-        offset=data_offset,
-        shape=(vertex_count,),
-    )
+    vertices = read_ply_vertices(path)
+    vertex_count = len(vertices)
     count = min(vertex_count, max_points)
     if count == vertex_count:
         indices = np.arange(vertex_count)
@@ -123,11 +66,13 @@ def _load_poses_with_nearest_intrinsics(
     if max_time_delta_s < 0.0:
         raise ValueError("max_time_delta_s must be nonnegative")
 
-    pose_rows = np.atleast_2d(
-        np.loadtxt(pose_path, comments="#", dtype=np.float64)
-    )
-    if pose_rows.shape[1] != 8:
-        raise ValueError(f"Expected 8 pose columns, found {pose_rows.shape[1]}")
+    pose_rows = np.atleast_2d(np.loadtxt(pose_path, comments="#", dtype=np.float64))
+    if pose_rows.shape[1] == 8:
+        pose_rows = np.column_stack((pose_rows, pose_rows[:, 0] / fps))
+    elif pose_rows.shape[1] != 9:
+        raise ValueError(f"Expected 8 or 9 pose columns, found {pose_rows.shape[1]}")
+    if not np.isfinite(pose_rows).all():
+        raise ValueError("Registered pose rows must contain finite numbers")
 
     with open(arkit_pose_path, encoding="utf-8") as source:
         payload = json.load(source)
@@ -147,7 +92,7 @@ def _load_poses_with_nearest_intrinsics(
         [float(sample["timestamp"]) for sample in samples], dtype=np.float64
     )
 
-    pose_times = pose_rows[:, 0] / fps
+    pose_times = pose_rows[:, 8]
     right = np.searchsorted(sample_times, pose_times, side="left")
     right = np.clip(right, 0, len(sample_times) - 1)
     left = np.maximum(right - 1, 0)
@@ -167,7 +112,7 @@ def _load_poses_with_nearest_intrinsics(
 
 
 def _intrinsics_for_display_orientation(
-    sample: dict, decoded_width: int, decoded_height: int
+    sample: dict, clockwise: int
 ) -> tuple[float, float, float, float, float, float]:
     """Orient an ARKit calibration like the auto-rotated decoded video."""
     intrinsics = sample["cameraIntrinsics"]
@@ -179,13 +124,24 @@ def _intrinsics_for_display_orientation(
     cx = float(intrinsics[6])
     cy = float(intrinsics[7])
 
-    source_landscape = source_width > source_height
-    decoded_landscape = decoded_width > decoded_height
-    if source_landscape != decoded_landscape:
-        fx, fy = fy, fx
-        cx, cy = cy, cx
-        source_width, source_height = source_height, source_width
-    return fx, fy, cx, cy, source_width, source_height
+    match clockwise % 360:
+        case 0:
+            return fx, fy, cx, cy, source_width, source_height
+        case 90:
+            return fy, fx, source_height - cy, cx, source_height, source_width
+        case 180:
+            return (
+                fx,
+                fy,
+                source_width - cx,
+                source_height - cy,
+                source_width,
+                source_height,
+            )
+        case 270:
+            return fy, fx, cy, source_width - cx, source_height, source_width
+        case _:
+            raise ValueError(f"Unsupported video display rotation: {clockwise}")
 
 
 class VideoPlyLoader(BaseLoader):
@@ -217,9 +173,7 @@ class VideoPlyLoader(BaseLoader):
             self.video_path = os.path.abspath(os.path.expanduser(video_path))
             self.cloud_path = os.path.abspath(os.path.expanduser(cloud_path))
             self.pose_path = os.path.abspath(os.path.expanduser(pose_path))
-            self.arkit_pose_path = os.path.abspath(
-                os.path.expanduser(arkit_pose_path)
-            )
+            self.arkit_pose_path = os.path.abspath(os.path.expanduser(arkit_pose_path))
             self.scene_id = os.path.basename(os.path.dirname(self.cloud_path))
         else:
             if sequence_dir is None:
@@ -232,9 +186,7 @@ class VideoPlyLoader(BaseLoader):
             self.pose_path = os.path.join(
                 self.sequence_dir, "output_poses_registered.txt"
             )
-            self.arkit_pose_path = os.path.join(
-                self.sequence_dir, "arkit_poses.json"
-            )
+            self.arkit_pose_path = os.path.join(self.sequence_dir, "arkit_poses.json")
             self.cloud_path = os.path.join(self.sequence_dir, "aligned.ply")
         for path in (
             self.video_path,
@@ -245,11 +197,13 @@ class VideoPlyLoader(BaseLoader):
             if not os.path.isfile(path):
                 raise FileNotFoundError(path)
 
-        rows, intrinsics_samples, intrinsics_deltas = _load_poses_with_nearest_intrinsics(
-            self.pose_path,
-            self.arkit_pose_path,
-            fps=fps,
-            max_time_delta_s=max_intrinsics_delta_s,
+        rows, intrinsics_samples, intrinsics_deltas = (
+            _load_poses_with_nearest_intrinsics(
+                self.pose_path,
+                self.arkit_pose_path,
+                fps=fps,
+                max_time_delta_s=max_intrinsics_delta_s,
+            )
         )
         rows = rows[start_frame - 1 :: skip_frames]
         intrinsics_samples = intrinsics_samples[start_frame - 1 :: skip_frames]
@@ -261,7 +215,6 @@ class VideoPlyLoader(BaseLoader):
         self.rows = rows
         self.intrinsics_samples = intrinsics_samples
         self.intrinsics_deltas = intrinsics_deltas
-        self.fps = float(fps)
         self.length = len(rows)
         self.index = 0
         self.resize = None
@@ -269,31 +222,36 @@ class VideoPlyLoader(BaseLoader):
         self.device_name = "timestamped-video"
 
         cap = cv2.VideoCapture(self.video_path)
-        if not cap.isOpened():
-            raise IOError(f"Cannot open video: {self.video_path}")
-        # OpenCV applies MP4 display rotation when this property is enabled.
-        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-        ok, image = cap.read()
-        cap.release()
+        try:
+            if not cap.isOpened():
+                raise ValueError(f"Cannot open video: {self.video_path}")
+            # OpenCV uses clockwise degrees for its automatic display rotation.
+            auto_rotation = cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+            orientation = cap.get(cv2.CAP_PROP_ORIENTATION_META) if auto_rotation else 0
+            if orientation % 90:
+                raise ValueError(f"Unsupported video display rotation: {orientation}")
+            self.display_rotation = int(orientation) % 360
+            ok, image = cap.read()
+        finally:
+            cap.release()
         if not ok:
-            raise IOError(f"Cannot decode video: {self.video_path}")
+            raise ValueError(f"Cannot decode video: {self.video_path}")
         self.decoded_height, self.decoded_width = image.shape[:2]
 
         self.sdp_w = torch.from_numpy(
             _read_binary_ply_xyz(self.cloud_path, max_cloud_points, seed=0)
         )
+        max_offset_ms = self.intrinsics_deltas.max(initial=0.0) * 1000
         print(
             f"VideoPlyLoader: {self.scene_id}, {self.length} timestamps, "
             f"{len(self.sdp_w)} sampled cloud points, "
             f"decoded {self.decoded_width}x{self.decoded_height}, "
-            f"maximum intrinsics offset {self.intrinsics_deltas.max(initial=0.0) * 1000:.1f}ms"
+            f"maximum intrinsics offset {max_offset_ms:.1f}ms"
         )
         self._init_prefetch()
 
     def load(self, idx):
-        row = self.rows[idx]
-        source_frame, x, y, z, qx, qy, qz, qw = row
-        timestamp_s = source_frame / self.fps
+        _, x, y, z, qx, qy, qz, qw, timestamp_s = self.rows[idx]
 
         cap = cv2.VideoCapture(self.video_path)
         cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
@@ -307,10 +265,8 @@ class VideoPlyLoader(BaseLoader):
         image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
         height, width = image_rgb.shape[:2]
 
-        fx, fy, cx, cy, calib_width, calib_height = (
-            _intrinsics_for_display_orientation(
-                self.intrinsics_samples[idx], width, height
-            )
+        fx, fy, cx, cy, calib_width, calib_height = _intrinsics_for_display_orientation(
+            self.intrinsics_samples[idx], self.display_rotation
         )
         scale_x = width / calib_width
         scale_y = height / calib_height

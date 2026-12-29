@@ -1,15 +1,17 @@
 """Coordinate replay attempts using generation-checked GCS objects."""
 
 import json
+import logging
 import time
 
-from google.api_core.exceptions import NotFound, PreconditionFailed
+from google.api_core.exceptions import GoogleAPIError, NotFound, PreconditionFailed
 
 from gcp_worker.contract import validate
 
 # Cover child shutdown and publication even when inference uses its full budget.
 PUBLICATION_GRACE = 300
 MAX_JOB_SECONDS = 3600
+log = logging.getLogger(__name__)
 
 
 class InvalidRequest(ValueError):
@@ -66,7 +68,21 @@ def _settle(bucket, request, worker_timeout, run):
 
     # A retry must never reuse files left by an interrupted attempt.
     attempt = claim.generation if prior is not None else None
-    result = run(request, deadline - time.time(), attempt)
+    try:
+        result = run(request, deadline - time.time(), attempt)
+    except Exception:
+        # Keep the generation for retry-specific artifact paths, and let another
+        # delivery proceed immediately if this attempt still owns the claim.
+        lease["leaseUntil"] = 0
+        try:
+            bucket.blob(name).upload_from_string(
+                json.dumps(lease), if_generation_match=claim.generation, timeout=30
+            )
+        except PreconditionFailed:
+            pass  # A new owner may already have acquired the lease.
+        except (GoogleAPIError, OSError):
+            log.exception("Could not release Boxer claim %s; it will expire", name)
+        raise
     try:
         bucket.blob(name).upload_from_string(
             json.dumps({"result": result}),
