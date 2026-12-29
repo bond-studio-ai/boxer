@@ -114,7 +114,7 @@ def _load_poses_with_nearest_intrinsics(
 def _intrinsics_for_display_orientation(
     sample: dict, clockwise: int
 ) -> tuple[float, float, float, float, float, float]:
-    """Orient an ARKit calibration like the auto-rotated decoded video."""
+    """Orient zero-based pixel coordinates like the auto-rotated decoded video."""
     intrinsics = sample["cameraIntrinsics"]
     resolution = sample["cameraResolution"]
     source_width = float(resolution["width"])
@@ -128,18 +128,18 @@ def _intrinsics_for_display_orientation(
         case 0:
             return fx, fy, cx, cy, source_width, source_height
         case 90:
-            return fy, fx, source_height - cy, cx, source_height, source_width
+            return fy, fx, source_height - 1 - cy, cx, source_height, source_width
         case 180:
             return (
                 fx,
                 fy,
-                source_width - cx,
-                source_height - cy,
+                source_width - 1 - cx,
+                source_height - 1 - cy,
                 source_width,
                 source_height,
             )
         case 270:
-            return fy, fx, cy, source_width - cx, source_height, source_width
+            return fy, fx, cy, source_width - 1 - cx, source_height, source_width
         case _:
             raise ValueError(f"Unsupported video display rotation: {clockwise}")
 

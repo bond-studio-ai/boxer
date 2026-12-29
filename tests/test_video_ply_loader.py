@@ -56,10 +56,10 @@ def test_load_poses_uses_frame_over_fps_and_drops_distant_samples(tmp_path):
     "clockwise,expected",
     [
         (0, (100, 110, 66, 30, 120, 80)),
-        (90, (110, 100, 50, 66, 80, 120)),
-        (180, (100, 110, 54, 50, 120, 80)),
-        (270, (110, 100, 30, 54, 80, 120)),
-        (-90, (110, 100, 30, 54, 80, 120)),
+        (90, (110, 100, 49, 66, 80, 120)),
+        (180, (100, 110, 53, 49, 120, 80)),
+        (270, (110, 100, 30, 53, 80, 120)),
+        (-90, (110, 100, 30, 53, 80, 120)),
     ],
 )
 def test_intrinsics_rotate_an_off_center_principal_point(clockwise, expected):
@@ -149,4 +149,5 @@ def test_loader_uses_registered_pts_for_calibration_seek_and_output(
     assert seeks == [1250]
     assert datum["time_ns0"] == 1_250_000_000
     assert datum["img0"].shape[-2:] == (120, 80)
+    assert datum["cam0"].c.tolist() == [49, 66]
     np.testing.assert_equal(datum["sdp_w"].numpy(), [[1, 2, 3]])
