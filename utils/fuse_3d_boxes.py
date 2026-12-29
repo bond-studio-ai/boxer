@@ -30,6 +30,7 @@ import numpy as np
 import torch
 
 from utils.file_io import ObbCsvWriter2, read_obb_csv
+from utils.ply_vertices import read_ply_vertices
 from utils.tw.obb import ObbTW, iou_mc7, iou_mc7_sparse
 from utils.tw.pose import PoseTW, rotation_from_euler
 from utils.tw.tensor_utils import (
@@ -47,26 +48,6 @@ SPATIALLM_CLASS_ALIASES = {
     "tub": "tub",
     "bathtub": "tub",
 }
-
-_PLY_DTYPES = {
-    "char": "i1",
-    "uchar": "u1",
-    "int8": "i1",
-    "uint8": "u1",
-    "short": "<i2",
-    "ushort": "<u2",
-    "int16": "<i2",
-    "uint16": "<u2",
-    "int": "<i4",
-    "uint": "<u4",
-    "int32": "<i4",
-    "uint32": "<u4",
-    "float": "<f4",
-    "float32": "<f4",
-    "double": "<f8",
-    "float64": "<f8",
-}
-
 
 def _spatiallm_class_name(label: str) -> str:
     """Map detector labels to SpatialLM names and normalize other labels."""
@@ -95,42 +76,6 @@ def format_spatiallm_bboxes(obbs: ObbTW) -> list[str]:
     return lines
 
 
-def _read_ply_vertex_layout(path: str) -> tuple[int, int, np.dtype]:
-    """Return binary little-endian PLY vertex count, offset, and dtype."""
-    properties = []
-    vertex_count = None
-    is_binary_little_endian = False
-    with open(path, "rb") as source:
-        if source.readline().decode("ascii").strip() != "ply":
-            raise ValueError(f"Not a PLY file: {path}")
-        in_vertices = False
-        while True:
-            line = source.readline()
-            if not line:
-                raise ValueError(f"PLY header has no end_header: {path}")
-            text = line.decode("ascii").strip()
-            fields = text.split()
-            if fields[:2] == ["format", "binary_little_endian"]:
-                is_binary_little_endian = True
-            elif fields[:2] == ["element", "vertex"]:
-                vertex_count = int(fields[2])
-                in_vertices = True
-            elif fields and fields[0] == "element":
-                in_vertices = False
-            elif in_vertices and fields and fields[0] == "property":
-                if fields[1] == "list":
-                    raise ValueError("List properties in PLY vertices are unsupported")
-                properties.append((fields[2], _PLY_DTYPES[fields[1]]))
-            elif text == "end_header":
-                data_offset = source.tell()
-                break
-    if not is_binary_little_endian:
-        raise ValueError(f"Only binary little-endian PLY files are supported: {path}")
-    if vertex_count is None or not {"x", "y", "z"}.issubset(dict(properties)):
-        raise ValueError(f"PLY vertex XYZ fields are missing: {path}")
-    return vertex_count, data_offset, np.dtype(properties)
-
-
 def format_spatiallm_point_subset_aabbs(
     obbs: ObbTW, point_cloud_path: str, chunk_size: int = 1_000_000
 ) -> list[str]:
@@ -141,14 +86,8 @@ def format_spatiallm_point_subset_aabbs(
     if count == 0:
         return []
 
-    vertex_count, offset, dtype = _read_ply_vertex_layout(point_cloud_path)
-    vertices = np.memmap(
-        point_cloud_path,
-        dtype=dtype,
-        mode="r",
-        offset=offset,
-        shape=(vertex_count,),
-    )
+    vertices = read_ply_vertices(point_cloud_path)
+    vertex_count = len(vertices)
     centers = obbs.T_world_object.t.detach().cpu().numpy().astype(np.float64)
     rotations = obbs.T_world_object.R.detach().cpu().numpy().astype(np.float64)
     extents = obbs.bb3_object.detach().cpu().numpy().astype(np.float64)

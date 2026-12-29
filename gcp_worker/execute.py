@@ -56,6 +56,7 @@ def _args(request, scratch):
 
 def execute(request, bucket, scratch, timeout, gpu_name, attempt=None):
     job = validate(request)
+    failed = {"version": 1, "jobId": job, "status": "failed"}
     started = time.monotonic()
     timings = {}
     phase = time.monotonic()
@@ -68,8 +69,18 @@ def execute(request, bucket, scratch, timeout, gpu_name, attempt=None):
     output = scratch / "output"
     output.mkdir()
     phase = time.monotonic()
-    subprocess.run(_args(request, scratch), check=True, timeout=timeout)
+    try:
+        subprocess.run(_args(request, scratch), check=True, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != os.EX_DATAERR:
+            raise
+        return {**failed, "error": "invalid_input"}
     timings["inferenceSeconds"] = time.monotonic() - phase
+    if any(
+        required and not (output / filename).is_file()
+        for filename, required in OUTPUT_FILES.values()
+    ):
+        return {**failed, "error": "worker_failed"}
 
     result = {
         "version": 1,
@@ -81,11 +92,9 @@ def execute(request, bucket, scratch, timeout, gpu_name, attempt=None):
     prefix = f"outputs/{job}"
     if attempt is not None:
         prefix += f"/{attempt}"
-    for key, (filename, required) in OUTPUT_FILES.items():
+    for key, (filename, _) in OUTPUT_FILES.items():
         path = output / filename
         if not path.is_file():
-            if required:
-                raise ValueError(f"Missing required Boxer artifact: {filename}")
             result[key] = None
             continue
         remote = f"{prefix}/{filename}"
