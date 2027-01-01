@@ -4,6 +4,7 @@
 
 """Tests for utils/track_3d_boxes.py — 3D bounding box tracker."""
 
+import pytest
 import torch
 
 from utils.track_3d_boxes import (
@@ -13,6 +14,16 @@ from utils.track_3d_boxes import (
 )
 from utils.tw.obb import make_obb
 from utils.tw.tensor_utils import pad_string, string2tensor
+
+
+@pytest.fixture(autouse=True)
+def cached_class_names(monkeypatch):
+    # Lifecycle tests use one known class. Keep the normal merge path without
+    # loading an external OWL checkpoint in a background thread.
+    monkeypatch.setattr(
+        "utils.fuse_3d_boxes._load_cached_text_embeddings",
+        lambda: {"chair": torch.ones(1)},
+    )
 
 
 def _make_det(position, sz=(1.0, 1.0, 1.0), prob=0.9, yaw=0.0, text="chair"):
@@ -136,9 +147,10 @@ class TestTrackerNoDetections:
         empty = torch.stack([det])[:0]
         tracker.update(empty, frame_idx=1)
         # Track should still exist (within max_missed)
-        assert (
-            len(tracker.tracks) >= 0
-        )  # may or may not be removed depending on missed_count
+        assert len(tracker.tracks) == 1
+        assert tracker.tracks[0].missed_count == 1
+        tracker.update(empty, frame_idx=2)
+        assert tracker.tracks == []
 
 
 class TestTrackerAging:
@@ -154,3 +166,38 @@ class TestTrackerAging:
 
         # Track should eventually be removed
         assert len(tracker.tracks) == 0
+
+
+def test_confidence_promotion_occlusion_reacquisition_and_retirement():
+    tracker = BoundingBox3DTracker(
+        min_hits=10,
+        min_confidence_mass=1.5,
+        max_missed=2,
+        force_cpu=True,
+        merge_iou_threshold=0,
+        verbose=False,
+        samp_per_dim=4,
+    )
+    boxes = torch.stack([_make_det([0.0, 0.0, 0.5], prob=0.8)])
+    empty = boxes[:0]
+    assert tracker.update(boxes, 0) == []
+    assert tracker.update(boxes, 1) == []
+    (track,) = tracker.update(boxes, 2)
+    assert track.state is TrackState.ACTIVE
+    unseen = torch.full((4, 3), 20.0)
+    for frame in range(3, 6):
+        assert tracker.update(empty, frame, observed_points=unseen) == [track]
+        assert track.state is TrackState.INACTIVE
+        assert not track.last_visible and track.missed_count == 0
+    assert tracker.update(empty, 6) == [track]
+    assert track.missed_count == 1
+    assert tracker.update(boxes, 7) == [track]
+    assert track.state is TrackState.ACTIVE and track.missed_count == 0
+    assert tracker.update(empty, 8) == [track]
+    assert tracker.update(empty, 9) == []
+    assert tracker.get_all_tracks() == []
+    tracker.update(boxes, 10)
+    tracker.reset()
+    assert tracker.get_all_tracks() == []
+    tracker.update(boxes, 11)
+    assert tracker.tracks[0].track_id == 0
