@@ -26,8 +26,6 @@ Algorithm per frame:
 """
 
 import time
-from dataclasses import dataclass
-from enum import Enum
 from typing import List, Optional
 
 import torch
@@ -36,6 +34,7 @@ from utils.fuse_3d_boxes import (
     align_boxes_r90,
     weighted_yaw_mean,
 )
+from utils.tracked_instance import TrackedInstance, TrackState
 from utils.tw.camera import CameraTW
 from utils.tw.obb import ObbTW, iou_mc7
 from utils.tw.pose import PoseTW, rotation_from_euler
@@ -43,12 +42,6 @@ from utils.tw.tensor_utils import (
     pad_string,
     string2tensor,
 )
-
-
-class TrackState(Enum):
-    TENTATIVE = 0  # New, not yet confirmed (support_count < min_hits)
-    ACTIVE = 1  # Confirmed track
-    INACTIVE = 2  # Lost (not matched for some frames)
 
 
 # Pairs of semantic labels that should be treated as near-identical for merging.
@@ -63,22 +56,6 @@ _SEM_OVERRIDES: dict[tuple[str, str], float] = {}
 for _a, _b, _s in _SEM_OVERRIDE_PAIRS:
     _SEM_OVERRIDES[(_a.lower(), _b.lower())] = _s
     _SEM_OVERRIDES[(_b.lower(), _a.lower())] = _s
-
-
-@dataclass
-class TrackedInstance:
-    """A tracked 3D object instance."""
-
-    obb: ObbTW  # Current fused OBB
-    track_id: int  # Unique monotonic ID
-    support_count: int  # Total matched detections
-    last_seen_frame: int  # Last frame index where matched
-    first_seen_frame: int  # First frame index where created
-    state: TrackState  # Current track state
-    accumulated_weight: float  # Running sum of confidence weights
-    missed_count: int = 0  # Frames where visible but unmatched
-    last_visible: bool = True  # Whether track was visible in last aging check
-    cached_text: str = "?"  # Cached text label (updated on match)
 
 
 class BoundingBox3DTracker:
@@ -301,7 +278,7 @@ class BoundingBox3DTracker:
         t_age = time.perf_counter()
 
         # Remove dead tracks
-        self.tracks = [t for t in self.tracks if not self._should_remove(t, frame_idx)]
+        self._retire_tracks(frame_idx)
         t_remove = time.perf_counter()
 
         # Merge duplicate tracks (every N frames to amortize cost)
@@ -383,19 +360,9 @@ class BoundingBox3DTracker:
         frame_idx: int,
     ) -> None:
         """Fuse a new detection into an existing track."""
-        track.support_count += 1
-        track.last_seen_frame = frame_idx
-        track.missed_count = 0
-        track.last_visible = True
-
-        # Promote TENTATIVE -> ACTIVE if enough hits or accumulated confidence
-        if track.state == TrackState.TENTATIVE and (
-            track.support_count >= self.min_hits
-            or track.accumulated_weight >= self.min_confidence_mass
-        ):
-            track.state = TrackState.ACTIVE
-        elif track.state == TrackState.INACTIVE:
-            track.state = TrackState.ACTIVE
+        track.matched(
+            frame_idx, min_hits=self.min_hits, min_confidence_mass=self.min_confidence_mass
+        )
 
         # Compute new weight
         new_weight = float(detection.prob.item())
@@ -667,7 +634,7 @@ class BoundingBox3DTracker:
         if self.merge_iou_threshold <= 0:
             return
 
-        all_candidates = [t for t in self.tracks if t.state != TrackState.TENTATIVE]
+        all_candidates = [t for t in self.tracks if t.confirmed]
         if len(all_candidates) < 2:
             return
 
@@ -915,32 +882,12 @@ class BoundingBox3DTracker:
                 f"pts_inside={(t_age_pts - t_age_vis) * 1000:.1f}ms"
             )
 
+        # Unsupported projections are occlusions. Missing camera or point
+        # data cannot veto visibility.
         for k, track in enumerate(tracks_to_age):
-            frames_since_seen = frame_idx - track.last_seen_frame
-            if track.state == TrackState.ACTIVE and frames_since_seen >= 1:
-                track.state = TrackState.INACTIVE
-
-            # Determine if track is projection-visible
-            if is_visible is not None:
-                projected_visible = is_visible[k].item()
-            else:
-                projected_visible = True  # conservative fallback
-
-            # Determine if track contains enough observed semidense points
-            if has_enough_points is not None:
-                contains_points = has_enough_points[k].item()
-            else:
-                contains_points = True  # conservative fallback (no point data)
-
-            # last_visible requires both frustum visibility and point support.
-            # This is the "strictly visible" definition used by viz + matching.
-            track.last_visible = projected_visible and contains_points
-            # Option B behavior: age only when the track is both in-FOV AND has
-            # enough currently observed points. Projected-but-unsupported tracks
-            # should persist (occluded / sparse observation) instead of being
-            # deleted by missed-count accumulation.
-            if projected_visible and contains_points:
-                track.missed_count += 1
+            projected = is_visible is None or is_visible[k].item()
+            supported = has_enough_points is None or has_enough_points[k].item()
+            track.unmatched(frame_idx, visible=projected and supported)
 
     def _age_tracks(
         self,
@@ -955,42 +902,21 @@ class BoundingBox3DTracker:
             self._age_tracks_batched(
                 all_indices, frame_idx, cam, T_world_rig, observed_points
             )
-        self.tracks = [t for t in self.tracks if not self._should_remove(t, frame_idx)]
+        self._retire_tracks(frame_idx)
 
-    def _should_remove(self, track: TrackedInstance, frame_idx: int) -> bool:
-        """Determine if a track should be removed."""
-        frames_since_seen = frame_idx - track.last_seen_frame
-
-        # Visibility-aware removal — scale patience by avg confidence
-        avg_prob = track.accumulated_weight / max(track.support_count, 1)
-        effective_max_missed = int(self.max_missed * (0.5 + avg_prob))
-        if track.missed_count >= effective_max_missed:
-            if self.verbose:
-                print(
-                    f"  [REMOVE] '{track.cached_text}' id={track.track_id} "
-                    f"missed={track.missed_count}/{effective_max_missed} "
-                    f"avg_prob={avg_prob:.3f} support={track.support_count}"
-                )
-            return True
-
-        # Remove TENTATIVE tracks that missed 2 frames
-        if track.state == TrackState.TENTATIVE and frames_since_seen >= 2:
-            if self.verbose:
-                print(
-                    f"  [REMOVE] '{track.cached_text}' id={track.track_id} "
-                    f"TENTATIVE missed {frames_since_seen} frames"
-                )
-            return True
-
-        return False
+    def _retire_tracks(self, frame_idx: int) -> None:
+        retained = []
+        for track in self.tracks:
+            reason = track.retirement_reason(frame_idx, self.max_missed)
+            if reason is None:
+                retained.append(track)
+            elif self.verbose:
+                print(f"  [REMOVE] '{track.cached_text}' id={track.track_id} {reason}")
+        self.tracks = retained
 
     def _get_active_tracks(self) -> list[TrackedInstance]:
-        """Return tracks that are ACTIVE or INACTIVE (still visible during brief occlusions)."""
-        return [
-            t
-            for t in self.tracks
-            if t.state in (TrackState.ACTIVE, TrackState.INACTIVE)
-        ]
+        """Keep confirmed instances in the output during brief occlusions."""
+        return [track for track in self.tracks if track.confirmed]
 
     def get_all_tracks(self) -> list[TrackedInstance]:
         """Return all tracks (including TENTATIVE and INACTIVE)."""
