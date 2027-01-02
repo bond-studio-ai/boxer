@@ -162,6 +162,7 @@ class VideoPlyLoader(BaseLoader):
         pose_path: str | None = None,
         arkit_pose_path: str | None = None,
     ):
+        super().__init__()
         explicit_paths = (video_path, cloud_path, pose_path, arkit_pose_path)
         if any(path is not None for path in explicit_paths):
             if not all(path is not None for path in explicit_paths):
@@ -248,7 +249,6 @@ class VideoPlyLoader(BaseLoader):
             f"decoded {self.decoded_width}x{self.decoded_height}, "
             f"maximum intrinsics offset {max_offset_ms:.1f}ms"
         )
-        self._init_prefetch()
 
     def load(self, idx):
         _, x, y, z, qx, qy, qz, qw, timestamp_s = self.rows[idx]

@@ -29,6 +29,13 @@ from boxernet.boxernet import BoxerNet, sdp_to_patches
 from owl.owl_wrapper import OwlWrapper
 from utils.demo_utils import CKPT_PATH, DEFAULT_BOXERNET_CKPT
 from utils.image import render_depth_patches
+from utils.prompt_detection import (
+    DetectionBoxes,
+    DetectionPreview,
+    DetectionRequest,
+    DetectionResult,
+    PromptDetection,
+)
 from utils.tw.camera import CameraTW
 from utils.tw.obb import BB3D_LINE_ORDERS, ObbTW
 from utils.tw.tensor_utils import find_nearest2
@@ -148,13 +155,7 @@ def main():
             self._prompted_labels: list[str] = []
             self._prompted_colors: list[tuple[float, float, float]] = []
             self._owl_text = "chair"
-            self._owl_stage = 0  # 0=idle, 1=showing 2D BBs, 2=showing 3D BBs
-            self._owl_stage_time = 0.0
-            self._owl_2d_boxes = []  # (N, 4) raw image coords (x1, x2, y1, y2)
-            self._owl_2d_scores = []  # (N,) float
-            self._owl_2d_colors = []  # (N,) pre-assigned colors
-            self._owl_3d_confs = []  # (N,) float, set after lift
-            self._owl_cached_datum = None
+            self._owl_detection = PromptDetection()
             self._owl_dt_owl = 0.0
             self._owl_dt_bxr = 0.0
             self._drawing = False
@@ -661,13 +662,12 @@ def main():
             v_norm = img_v / self._rgb_vrs_h
             return ix + u_norm * iw, iy + v_norm * ih
 
-        def _run_owl_prompt(self):
-            """Run OWL 2D detection and enter stage 1 (showing 2D BBs)."""
-            self._owl_stage = 0  # reset so early returns don't re-trigger
+        def _run_owl_prompt(self, request: DetectionRequest) -> DetectionPreview | None:
+            """Detect and prepare the matching frame for the 3D lift."""
             if self.total_frames == 0:
                 return
 
-            ts_ns = self.sorted_timestamps[self.current_frame_idx]
+            ts_ns = self.sorted_timestamps[request.frame]
             cam, T_wr = self._get_cam_and_pose(ts_ns)
             if cam is None or T_wr is None:
                 print("No camera/pose available for this frame")
@@ -680,12 +680,12 @@ def main():
 
             H, W = img_np.shape[:2]
             # Run OWL 2D detection
-            owl.set_text_prompts([self._owl_text])
+            owl.set_text_prompts([request.prompt])
             img_torch_255 = (
                 torch.from_numpy(img_np).permute(2, 0, 1).float()[None]
             )  # (1, 3, H, W) in [0, 255]
             t0 = time.perf_counter()
-            boxes, scores2d, label_ints, _ = owl.forward(
+            boxes, scores2d, _, _ = owl.forward(
                 img_torch_255, resize_to_HW=(906, 906)
             )
             self._owl_dt_owl = (time.perf_counter() - t0) * 1000
@@ -693,9 +693,10 @@ def main():
             n_dets = len(boxes)
             if n_dets == 0:
                 print(
-                    f"OWL: 0 detections for '{self._owl_text}' ({self._owl_dt_owl:.0f}ms)"
+                    f"OWL: 0 detections for '{request.prompt}' "
+                    f"({self._owl_dt_owl:.0f}ms)"
                 )
-                self._flash_text = f"0 detections for '{self._owl_text}'"
+                self._flash_text = f"0 detections for '{request.prompt}'"
                 self._flash_color = (1.0, 0.2, 0.2)
                 self._flash_time = 1.5
                 rect = getattr(self, "_img_screen_rect", None)
@@ -706,17 +707,13 @@ def main():
                     )
                 return
 
-            # Store 2D results for overlay, pre-assign colors to match 3D
-            self._owl_2d_boxes = (
-                boxes.numpy()
-            )  # (N, 4) in (x1, x2, y1, y2) raw image coords
-            self._owl_2d_scores = scores2d.numpy()  # (N,)
             base = len(self._prompted_obbs)
-            self._owl_2d_colors = [
-                _BOX_COLORS[(base + 1 + i) % len(_BOX_COLORS)] for i in range(n_dets)
-            ]
+            detections = DetectionBoxes(
+                boxes.numpy(),
+                scores2d.numpy(),
+                [_BOX_COLORS[(base + 1 + i) % len(_BOX_COLORS)] for i in range(n_dets)],
+            )
 
-            # Cache BoxerNet datum for stage 2
             bxr_hw = boxernet.hw
             scale_x = bxr_hw / W
             scale_y = bxr_hw / H
@@ -752,61 +749,41 @@ def main():
                     datum[k] = v.to(device)
                 elif hasattr(v, "_data"):
                     datum[k] = v.to(device)
-            self._owl_cached_datum = datum
-
             print(
-                f"OWL: {n_dets} detections for '{self._owl_text}' ({self._owl_dt_owl:.0f}ms)"
+                f"OWL: {n_dets} detections for '{request.prompt}' "
+                f"({self._owl_dt_owl:.0f}ms)"
             )
-            self._owl_stage = 1
-            self._owl_stage_time = 12.0
+            return DetectionPreview(detections, datum)
 
-        def _run_owl_lift(self):
-            """Stage 2: lift cached OWL 2D BBs to 3D via BoxerNet."""
-            datum = self._owl_cached_datum
-            if datum is None:
-                self._owl_stage = 0
-                return
+        def _run_owl_lift(
+            self, request: DetectionRequest, preview: DetectionPreview
+        ) -> DetectionResult:
+            """Lift the preceding frame's visible 2D detections."""
+            t1 = time.perf_counter()
+            if device == "mps":
+                outputs = boxernet.forward(preview.datum)
+            else:
+                with torch.autocast(device_type=device, dtype=precision_dtype):
+                    outputs = boxernet.forward(preview.datum)
+            obbs = outputs["obbs_pr_w"].cpu()[0]
+            self._owl_dt_bxr = (time.perf_counter() - t1) * 1000
 
-            try:
-                t1 = time.perf_counter()
-                if device == "mps":
-                    outputs = boxernet.forward(datum)
-                else:
-                    with torch.autocast(device_type=device, dtype=precision_dtype):
-                        outputs = boxernet.forward(datum)
-                obb_pr_w = outputs["obbs_pr_w"].cpu()[0]  # (M, ...)
-                self._owl_dt_bxr = (time.perf_counter() - t1) * 1000
+            confidence = [float(obb.prob.squeeze()) for obb in obbs]
+            estimates = [(conf, conf >= self.conf_threshold) for conf in confidence]
+            for obb, color, (_, keep) in zip(obbs, preview.boxes.colors, estimates):
+                if keep:
+                    self._prompted_obbs.append(obb)
+                    self._prompted_labels.append(request.prompt)
+                    self._prompted_colors.append(color)
 
-                self._owl_3d_confs = []
-                n_accepted = 0
-                for i in range(len(obb_pr_w)):
-                    obb = obb_pr_w[i]
-                    conf = float(obb.prob.squeeze())
-                    self._owl_3d_confs.append(conf)
-                    if conf >= self.conf_threshold:
-                        n_accepted += 1
-                        self._prompted_obbs.append(obb)
-                        self._prompted_labels.append(self._owl_text)
-                        self._prompted_colors.append(self._owl_2d_colors[i])
-
-                self._prompt_dirty = True
-                n_dets = len(obb_pr_w)
-                timing = f"owl:{self._owl_dt_owl:.0f}ms bxr:{self._owl_dt_bxr:.0f}ms"
-                print(
-                    f"BoxerNet lift: {n_accepted}/{n_dets} accepted "
-                    f"(>={self.conf_threshold:.2f}) {timing}"
-                )
-
-                self._owl_stage = 2
-                self._owl_stage_time = 2.0
-            except Exception as e:
-                import traceback
-
-                traceback.print_exc()
-                print(f"  -> BoxerNet lift error: {e}")
-                self._owl_stage = 0
-
-            self._owl_cached_datum = None
+            self._prompt_dirty = True
+            timing = f"owl:{self._owl_dt_owl:.0f}ms bxr:{self._owl_dt_bxr:.0f}ms"
+            accepted = sum(keep for _, keep in estimates)
+            print(
+                f"BoxerNet lift: {accepted}/{len(obbs)} accepted "
+                f"(>={self.conf_threshold:.2f}) {timing}"
+            )
+            return DetectionResult(preview.boxes, estimates)
 
         def _load_raw_image(self, ts_ns):
             """Load the raw (unscaled, unrotated) RGB image for a timestamp."""
@@ -1189,97 +1166,66 @@ def main():
                 col = imgui.get_color_u32_rgba(r, g, b, alpha)
                 draw_list.add_text(tx + 8, ty, col, self._flash_text)
 
-            # ── OWL staged detection overlay ─────────────────────────
-            if self._owl_stage == -1:
-                # Frame 1: show "Detecting..." overlay, advance to stage -2
-                rect = getattr(self, "_img_screen_rect", None)
-                if rect is not None:
-                    draw_list = imgui.get_foreground_draw_list()
-                    cx = rect[0] + rect[2] / 2
-                    cy = rect[1] + rect[3] / 2
-                    text = f"Detecting '{self._owl_text}'..."
-                    tw = len(text) * 7 + 16
-                    col = imgui.get_color_u32_rgba(1.0, 1.0, 0.2, 1.0)
-                    draw_list.add_text(cx - tw / 2 + 8, cy - 8, col, text)
-                self._owl_stage = -2  # will run OWL next frame
+            try:
+                self._owl_detection.render_next(
+                    self.current_frame_idx,
+                    draw=self._draw_owl_overlay,
+                    detect=self._run_owl_prompt,
+                    lift=self._run_owl_lift,
+                )
+            except Exception:
+                import traceback
 
-            elif self._owl_stage == -2:
-                # Frame 2: run OWL (blocks), keep showing overlay
-                rect = getattr(self, "_img_screen_rect", None)
-                if rect is not None:
-                    draw_list = imgui.get_foreground_draw_list()
-                    cx = rect[0] + rect[2] / 2
-                    cy = rect[1] + rect[3] / 2
-                    text = f"Detecting '{self._owl_text}'..."
-                    tw = len(text) * 7 + 16
-                    col = imgui.get_color_u32_rgba(1.0, 1.0, 0.2, 1.0)
-                    draw_list.add_text(cx - tw / 2 + 8, cy - 8, col, text)
-                self._run_owl_prompt()
-
-            if self._owl_stage > 0:
-                self._owl_stage_time -= 1.0 / 60.0
-                draw_list = imgui.get_foreground_draw_list()
-
-                if self._owl_stage == 1:
-                    # Draw 2D BBs with scores on the image
-                    for i, (box, score) in enumerate(
-                        zip(self._owl_2d_boxes, self._owl_2d_scores)
-                    ):
-                        x1, x2, y1, y2 = box
-                        tl = self._image_to_screen_coords(x1, y1)
-                        br = self._image_to_screen_coords(x2, y2)
-                        if tl is None or br is None:
-                            continue
-                        color = self._owl_2d_colors[i]
-                        col = imgui.get_color_u32_rgba(
-                            color[0], color[1], color[2], 0.9
-                        )
-                        draw_list.add_rect(
-                            tl[0], tl[1], br[0], br[1], col, thickness=6.0
-                        )
-                        # Score label at top-left of box
-                        label = f"{score:.2f}"
-                        draw_list.add_text(tl[0] + 4, tl[1] - 16, col, label)
-
-                    # Lift to 3D on the next frame (so 2D BBs render first)
-                    if self._owl_stage_time < 12.0:
-                        self._run_owl_lift()
-
-                elif self._owl_stage == 2:
-                    # Draw 2D BBs colored by 3D acceptance
-                    for i, (box, conf3d) in enumerate(
-                        zip(self._owl_2d_boxes, self._owl_3d_confs)
-                    ):
-                        x1, x2, y1, y2 = box
-                        tl = self._image_to_screen_coords(x1, y1)
-                        br = self._image_to_screen_coords(x2, y2)
-                        if tl is None or br is None:
-                            continue
-                        accepted = conf3d >= self.conf_threshold
-                        if accepted:
-                            color = self._owl_2d_colors[i]
-                            col = imgui.get_color_u32_rgba(
-                                color[0], color[1], color[2], 0.9
-                            )
-                        else:
-                            col = imgui.get_color_u32_rgba(1.0, 0.2, 0.2, 0.5)
-                        draw_list.add_rect(
-                            tl[0], tl[1], br[0], br[1], col, thickness=3.0
-                        )
-                        # 3D conf label
-                        tag = "3D" if accepted else "rej"
-                        label = f"{tag} {conf3d:.2f}"
-                        draw_list.add_text(tl[0] + 4, tl[1] - 16, col, label)
-
-                    if self._owl_stage_time <= 0:
-                        self._owl_stage = 0
-                        self._owl_2d_boxes = []
-                        self._owl_2d_scores = []
-                        self._owl_2d_colors = []
-                        self._owl_3d_confs = []
+                self._owl_detection.cancel()
+                traceback.print_exc()
 
             # ── Bottom playback bar ──────────────────────────────────
             self._render_bottom_playback_bar()
+
+        def _draw_owl_overlay(
+            self, overlay: DetectionRequest | DetectionBoxes | DetectionResult
+        ) -> None:
+            if isinstance(overlay, DetectionRequest):
+                rect = getattr(self, "_img_screen_rect", None)
+                if rect is None:
+                    return
+                cx = rect[0] + rect[2] / 2
+                cy = rect[1] + rect[3] / 2
+                text = f"Detecting '{overlay.prompt}'..."
+                width = len(text) * 7 + 16
+                color = imgui.get_color_u32_rgba(1.0, 1.0, 0.2, 1.0)
+                imgui.get_foreground_draw_list().add_text(
+                    cx - width / 2 + 8, cy - 8, color, text
+                )
+                return
+
+            lifted = overlay if isinstance(overlay, DetectionResult) else None
+            detections = lifted.boxes if lifted else overlay
+            draw_list = imgui.get_foreground_draw_list()
+            for index, (box, score, rgb) in enumerate(
+                zip(detections.boxes, detections.scores, detections.colors)
+            ):
+                x1, x2, y1, y2 = box
+                tl = self._image_to_screen_coords(x1, y1)
+                br = self._image_to_screen_coords(x2, y2)
+                if tl is None or br is None:
+                    continue
+                color = imgui.get_color_u32_rgba(*rgb, 0.9)
+                label = f"{score:.2f}"
+                thickness = 6.0
+                if lifted is not None:
+                    if index >= len(lifted.estimates):
+                        continue
+                    confidence, accepted = lifted.estimates[index]
+                    tag = "3D" if accepted else "rej"
+                    label = f"{tag} {confidence:.2f}"
+                    thickness = 3.0
+                    if not accepted:
+                        color = imgui.get_color_u32_rgba(1.0, 0.2, 0.2, 0.5)
+                draw_list.add_rect(
+                    tl[0], tl[1], br[0], br[1], color, thickness=thickness
+                )
+                draw_list.add_text(tl[0] + 4, tl[1] - 16, color, label)
 
         def _render_bottom_playback_bar(self):
             """Render a horizontal playback bar anchored to the bottom."""
@@ -1365,6 +1311,7 @@ def main():
             imgui.text_colored("Option B: Detect Text (OWL)", 0.2, 0.8, 1.0)
             imgui.spacing()
             imgui.push_item_width(300)
+            previous_prompt = self._owl_text
             enter_pressed, self._owl_text = imgui.input_text(
                 "##owl_prompt",
                 self._owl_text,
@@ -1376,11 +1323,14 @@ def main():
                 imgui.set_keyboard_focus_here(-1)
             imgui.pop_item_width()
             imgui.same_line()
-            if (imgui.button("Detect") or enter_pressed) and self._owl_stage == 0:
-                self._owl_stage = -1  # pending: renders overlay, then runs OWL
+            if self._owl_text != previous_prompt:
+                self._owl_detection.cancel()
+            if imgui.button("Detect") or enter_pressed:
+                self._owl_detection.request(self.current_frame_idx, self._owl_text)
             imgui.spacing()
 
             if imgui.button("Clear All"):
+                self._owl_detection.cancel()
                 self._prompted_obbs.clear()
                 self._prompted_labels.clear()
                 self._prompted_colors.clear()
@@ -1388,6 +1338,7 @@ def main():
             if len(self._prompted_obbs) > 0:
                 imgui.same_line()
                 if imgui.button("Undo Last"):
+                    self._owl_detection.cancel()
                     self._prompted_obbs.pop()
                     self._prompted_labels.pop()
                     self._prompted_colors.pop()
@@ -1703,7 +1654,11 @@ def main():
 
         def _step_to_frame(self, target_idx: int) -> None:
             """Override to update prompted OBB projections on frame change."""
+            previous_frame = self.current_frame_idx
             super()._step_to_frame(target_idx)
+            if self.current_frame_idx != previous_frame:
+                self._owl_detection.cancel()
+                self._flash_time = 0.0
             # Reload per-frame SDP for omni3d (each image has its own depth)
             # Also clear 3D BBs since each image has its own coordinate frame
             if dataset_type == "omni3d":
