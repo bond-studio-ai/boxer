@@ -5,7 +5,6 @@
 # pyre-unsafe
 import contextlib
 import os
-import threading
 
 # Silence VRS/projectaria_tools logging before importing
 os.environ.setdefault("GLOG_minloglevel", "2")  # Suppress INFO and WARNING
@@ -91,6 +90,7 @@ class AriaLoader(BaseLoader):
         obb_max_depth=None,  # Max distance (meters) from camera to keep OBBs
         restrict_range=True,  # restrict frames to intersection of modality time ranges.
     ):
+        super().__init__()
         self.camera = camera
         self.with_img = with_img
         self.with_traj = with_traj
@@ -424,11 +424,6 @@ class AriaLoader(BaseLoader):
 
         self.index = start_n
         self.count = 0
-
-        # Prefetch: load next frame in background thread
-        self._prefetch_result = None
-        self._prefetch_thread = None
-        self._start_prefetch()
 
     def _compute_valid_time_range(self):
         """Compute intersection of all enabled modality time ranges.
@@ -947,45 +942,9 @@ class AriaLoader(BaseLoader):
 
         return output
 
-    def _start_prefetch(self):
-        """Start prefetching the frame at self.index in a background thread."""
-        if self.index > self.end_index or self.count >= self.max_n:
-            return
-        idx = self.index
-        self._prefetch_result = None
-        self._prefetch_thread = threading.Thread(
-            target=self._prefetch_worker, args=(idx,), daemon=True
-        )
-        self._prefetch_thread.start()
+    def _has_frame(self) -> bool:
+        return self.index <= self.end_index and self.count < self.max_n
 
-    def _prefetch_worker(self, idx):
-        """Background worker that loads a single frame."""
-        try:
-            self._prefetch_result = self.load(idx=idx)
-        except Exception as e:
-            self._prefetch_result = e
-
-    def __next__(self):
-        if self.index > self.end_index or self.count >= self.max_n:
-            raise StopIteration
-
-        # Wait for prefetched result
-        if self._prefetch_thread is not None:
-            self._prefetch_thread.join()
-            out = self._prefetch_result
-            self._prefetch_thread = None
-            self._prefetch_result = None
-        else:
-            out = self.load(idx=self.index)
-
-        # Re-raise exceptions from the worker thread
-        if isinstance(out, Exception):
-            raise out
-
+    def _advance_frame(self):
         self.index += self.skip_n
         self.count += 1
-
-        # Kick off prefetch for the next frame
-        self._start_prefetch()
-
-        return out

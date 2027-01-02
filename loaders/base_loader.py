@@ -4,13 +4,20 @@
 
 # pyre-unsafe
 import threading
-from typing import Optional
+from concurrent.futures import Future, wait
+from dataclasses import dataclass
 
 import numpy as np
 import torch
 
 # Structure classes filtered out by default across all loaders
 STRUCTURE_CLASSES = {"floor", "wall", "shelter"}
+
+
+@dataclass
+class _PendingFrame:
+    index: int
+    result: Future[dict]
 
 
 class BaseLoader:
@@ -25,69 +32,96 @@ class BaseLoader:
         bb2d0:        (M, 4) torch.Tensor 2D bounding boxes
         obbs:         ObbTW ground-truth 3D bounding boxes
 
-    Subclasses implement load(idx) and call _init_prefetch() at the end of
-    __init__ to enable background prefetching. The base __next__/__iter__
-    handle the iterator protocol, index management, and prefetch coordination.
+    Subclasses implement load(idx). Iteration prefetches the next frame while
+    the caller processes the current one. Setup callers can start prefetching
+    after configuring resize by calling _init_prefetch().
     """
 
     camera: str = "unknown"
     device_name: str = "unknown"
-    resize: Optional[tuple] = None
 
-    # --- Iterator protocol with prefetch ---
+    def __init__(self):
+        self._resize = None
+        self._pending: _PendingFrame | None = None
+        self._iteration_lock = threading.Lock()
+
+    @property
+    def resize(self):
+        return self._resize
+
+    @resize.setter
+    def resize(self, value):
+        with self._iteration_lock:
+            self._retire_prefetch()
+            self._resize = value
 
     def __len__(self) -> int:
         return self.length
 
     def __iter__(self):
-        self.index = 0
+        with self._iteration_lock:
+            if self.index != 0:
+                self._retire_prefetch()
+                self.index = 0
         return self
 
     def load(self, idx) -> dict:
         """Load a single frame by index. Subclasses must implement this."""
         raise NotImplementedError
 
+    def _has_frame(self) -> bool:
+        return self.index < self.length
+
+    def _advance_frame(self):
+        self.index += 1
+
+    def _retire_prefetch(self):
+        if self._pending is not None:
+            # The worker must finish borrowing the loader before resize changes
+            # or another frame reads the same underlying provider or decoder.
+            wait([self._pending.result])
+            self._pending = None
+
     def _init_prefetch(self):
-        """Initialize and start prefetching. Call at end of subclass __init__."""
-        self._prefetch_result = None
-        self._prefetch_thread = None
-        self._start_prefetch()
+        with self._iteration_lock:
+            self._retire_prefetch()
+            self._start_prefetch()
 
     def _start_prefetch(self):
-        """Start prefetching the frame at self.index in a background thread."""
-        if self.index >= self.length:
+        if not self._has_frame():
             return
-        self._prefetch_result = None
-        self._prefetch_thread = threading.Thread(
-            target=self._prefetch_worker, args=(self.index,), daemon=True
+        pending = _PendingFrame(self.index, Future())
+        worker = threading.Thread(
+            target=self._prefetch_worker, args=(pending,), daemon=True
         )
-        self._prefetch_thread.start()
+        worker.start()
+        self._pending = pending
 
-    def _prefetch_worker(self, idx):
-        """Background worker that loads a single frame."""
+    def _prefetch_worker(self, pending: _PendingFrame):
         try:
-            self._prefetch_result = self.load(idx=idx)
-        except Exception as e:
-            self._prefetch_result = e
+            frame = self.load(idx=pending.index)
+        except BaseException as exc:
+            pending.result.set_exception(exc)
+        else:
+            pending.result.set_result(frame)
 
     def __next__(self) -> dict:
-        if self.index >= self.length:
-            raise StopIteration
+        with self._iteration_lock:
+            if not self._has_frame():
+                self._retire_prefetch()
+                raise StopIteration
 
-        if self._prefetch_thread is not None:
-            self._prefetch_thread.join()
-            out = self._prefetch_result
-            self._prefetch_thread = None
-            self._prefetch_result = None
-        else:
-            out = self.load(idx=self.index)
+            pending = self._pending
+            if pending is not None and pending.index == self.index:
+                self._pending = None
+                frame = pending.result.result()
+            else:
+                self._retire_prefetch()
+                frame = self.load(idx=self.index)
 
-        if isinstance(out, Exception):
-            raise out
-
-        self.index += 1
-        self._start_prefetch()
-        return out
+            self._advance_frame()
+            self._start_prefetch()
+            return frame
 
     # --- Shared utility methods ---
 

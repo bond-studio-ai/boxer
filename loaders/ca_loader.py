@@ -84,6 +84,7 @@ class CALoader(BaseLoader):
         num_samples=100000,  # per-frame: dense for BoxerNet input
         num_samples_global=10000,  # global cloud: sparse for viewer
     ):
+        super().__init__()
         seq_name = seq_name.strip("/")
         # Find the extracted data directory.
         from utils.demo_utils import SAMPLE_DATA_PATH
@@ -149,8 +150,6 @@ class CALoader(BaseLoader):
         self.sdp_ws = None
 
         print(f"Found {self.length} frames in {data_dir}")
-
-        self._init_prefetch()
 
     def load_all(self):
         """Pre-load all frames into memory (for viewer random access).

@@ -130,6 +130,7 @@ class OmniLoader(BaseLoader):
         seed: int = 42,
         remove_no_3d: bool = True,
     ):
+        super().__init__()
         if data_root is None:
             data_root = os.path.join(SAMPLE_DATA_PATH, "Omni3D")
 
@@ -209,8 +210,6 @@ class OmniLoader(BaseLoader):
             f"Loaded {self.length} images from {dataset_name} {split} "
             f"({num_annotations} total annotations)"
         )
-
-        self._init_prefetch()
 
     def load(self, idx):
         img_info = self.images[idx]

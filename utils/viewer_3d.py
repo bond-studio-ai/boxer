@@ -1203,6 +1203,33 @@ def _infer_fps_from_timestamps_ns(
     return fps
 
 
+@dataclass(frozen=True)
+class _FusionSettings:
+    iou_threshold: float
+    min_detections: int
+    confidence_weighting: str
+    samp_per_dim: int
+    semantic_threshold: float
+    enable_nms: bool
+    nms_iou_threshold: float
+    prob_threshold: float
+    fixture_prob_threshold: float
+
+
+@dataclass(frozen=True)
+class _FusionSnapshot:
+    settings: _FusionSettings
+    source: ObbTW
+
+
+@dataclass(frozen=True)
+class _FilteredDetections:
+    source: ObbTW
+    thresholds: tuple[float, float]
+    detections: ObbTW
+    indices: torch.Tensor
+
+
 class OBBViewer(OrbitViewer):
     """Viewer for rendering 3D oriented bounding boxes."""
 
@@ -1334,9 +1361,6 @@ class OBBViewer(OrbitViewer):
         self.show_text_labels = False  # Toggle text labels on fused boxes
         self.show_dimensions = False  # Toggle dimensions display on text labels
         self.frame_obb_sets = FrameObbSets()
-        self.tracked_all_vbo = None  # Separate VBO for tracked-all boxes
-        self.tracked_all_vao = None  # Separate VAO for tracked-all boxes
-        self.tracked_all_vertex_count = 0
         self.tracked_all_text_labels = []  # Text labels for each fused instance
         self.tracked_all_label_positions = []  # 3D positions for text labels
         self.tracked_all_label_colors = []  # Per-instance RGB colors for label backgrounds
@@ -1354,15 +1378,7 @@ class OBBViewer(OrbitViewer):
         self.fusion_enable_nms = True  # Enable NMS on fused boxes
         self.fusion_nms_iou_threshold = 0.6  # IoU threshold for NMS (>0.7 = redundant)
 
-        # Snapshot defaults for reset button
-        self._default_prob_threshold = self.prob_threshold
-        self._default_fusion_iou_threshold = self.fusion_iou_threshold
-        self._default_fusion_min_detections = self.fusion_min_detections
-        self._default_fusion_confidence_weighting = self.fusion_confidence_weighting
-        self._default_fusion_samp_per_dim = self.fusion_samp_per_dim
-        self._default_fusion_semantic_threshold = self.fusion_semantic_threshold
-        self._default_fusion_enable_nms = self.fusion_enable_nms
-        self._default_fusion_nms_iou_threshold = self.fusion_nms_iou_threshold
+        self._default_fusion = self._fusion_settings()
 
         # Line rendering parameters
         self.raw_line_width = 2  # Line width for raw detections
@@ -1377,22 +1393,8 @@ class OBBViewer(OrbitViewer):
         # UI panel width for text label culling
         self.ui_panel_width = 450  # Labels with x < this are hidden
 
-        # Track last fusion parameters to detect when they're out of date
-        self._last_fusion_iou_threshold: Optional[float] = None
-        self._last_fusion_min_detections: Optional[int] = None
-        self._last_fusion_confidence_weighting: Optional[str] = None
-        self._last_fusion_samp_per_dim: Optional[int] = None
-        self._last_fusion_semantic_threshold: Optional[float] = None
-        self._last_fusion_enable_nms: Optional[bool] = None
-        self._last_fusion_nms_iou_threshold: Optional[float] = None
-        self._last_fusion_prob_threshold: Optional[float] = (
-            None  # Track prob threshold too
-        )
-
-        # Cache for filtered detections (to avoid recomputing every frame)
-        self._cached_filtered_obbs: Optional[ObbTW] = None
-        self._cached_prob_threshold: Optional[float] = None
-        self._cached_filtered_indices: Optional[torch.Tensor] = None  # Track indices
+        self._last_fusion: _FusionSnapshot | None = None
+        self._filtered_detections: _FilteredDetections | None = None
 
         # Camera view save/load
         self.view_save_path = view_save_path
@@ -1424,7 +1426,7 @@ class OBBViewer(OrbitViewer):
 
         # Override defaults for white-background-friendly viewing
         self.bg_color_index = 0  # White background
-        self._apply_visual_theme()
+        self._apply_visual_theme(refresh_boxes=False)
 
         if self.total_frames > 0:
             self._step_to_frame(self.current_frame_idx)
@@ -1438,46 +1440,32 @@ class OBBViewer(OrbitViewer):
             f"OBBViewer init complete in {(time_module.perf_counter() - t_init0):.2f}s"
         )
 
-    def _apply_visual_theme(self) -> None:
+    def _apply_visual_theme(self, *, refresh_boxes: bool = True) -> None:
         """Apply the unified Light/Dark visual theme across bg/points/text."""
-        # Light
-        if self.visual_theme_mode == 0:
-            self.bg_color_index = 0  # white
-            if hasattr(self, "sdp_color_index"):
-                self.sdp_color_index = 3  # dark grey points
-                if hasattr(self, "_rebuild_point_vbo_color"):
-                    self._rebuild_point_vbo_color()
-            self.overlay_text_rgb = (0.25, 0.25, 0.25)
-            self.overlay_text_bg_rgba = (1.0, 1.0, 1.0, 0.6)
-            return
-
-        # Dark
-        self.bg_color_index = 3  # black
+        light = self.visual_theme_mode == 0
+        self.bg_color_index = 0 if light else 3
         if hasattr(self, "sdp_color_index"):
-            self.sdp_color_index = 1  # light grey points
-            if hasattr(self, "_rebuild_point_vbo_color"):
-                self._rebuild_point_vbo_color()
-        self.overlay_text_rgb = (0.8, 0.8, 0.8)
-        self.overlay_text_bg_rgba = (0.0, 0.0, 0.0, 0.6)
+            self.sdp_color_index = 3 if light else 1
+            self._rebuild_point_vbo_color()
+        self.overlay_text_rgb = (0.25, 0.25, 0.25) if light else (0.8, 0.8, 0.8)
+        self.overlay_text_bg_rgba = (
+            (1.0, 1.0, 1.0, 0.6) if light else (0.0, 0.0, 0.0, 0.6)
+        )
+        if refresh_boxes:
+            self._refresh_theme_boxes()
 
-        # Random color modes are theme-dependent; refresh views when theme changes.
-        if getattr(self, "color_mode", None) == COLOR_MODE_RANDOM:
-            if hasattr(self, "_build_geometry_cache"):
-                self._build_geometry_cache()
-            if getattr(self, "tracked_all_instances", None) and hasattr(
-                self.tracked_all_instances[0], "obb"
-            ):
-                self._build_tracked_all_geometry()
-            if hasattr(self, "_rgb_tracked_all_color_cache"):
-                self._rgb_tracked_all_color_cache = None
-            if hasattr(self, "_rebuild_rgb_projections"):
-                self._rebuild_rgb_projections()
-        if hasattr(self, "track_color_mode") and self.track_color_mode == 4:
-            if (
-                hasattr(self, "_rebuild_current_view")
-                and getattr(self, "total_frames", 0) > 0
-            ):
-                self._rebuild_current_view()
+    def _refresh_theme_boxes(self) -> None:
+        if self.color_mode == COLOR_MODE_RANDOM:
+            self._refresh_box_colors()
+
+    def _refresh_box_colors(self) -> None:
+        self._build_geometry_cache()
+        if self.tracked_all_instances:
+            self._build_tracked_all_geometry()
+        self._refresh_fused_rgb()
+
+    def _refresh_fused_rgb(self) -> None:
+        """Refresh derived RGB overlays in viewers that have an RGB panel."""
 
     def _focus_on_scene(self) -> None:
         """Center camera on the bounding box of filtered detections."""
@@ -1775,12 +1763,14 @@ class OBBViewer(OrbitViewer):
         Returns:
             Tuple of (filtered_obbs, indices) where indices are the positions in all_obbs
         """
-        # Return cached result if threshold hasn't changed
+        configuration = self.prob_threshold, self.shower_fixture_prob_threshold
+        cached = self._filtered_detections
         if (
-            self._cached_filtered_obbs is not None
-            and self._cached_prob_threshold == self.prob_threshold
+            cached is not None
+            and cached.source is self.all_obbs
+            and cached.thresholds == configuration
         ):
-            return self._cached_filtered_obbs, self._cached_filtered_indices
+            return cached.detections, cached.indices
 
         # Filter using vectorized tensor operation (much faster than Python loops!)
         labels = self.all_obbs.text_string()
@@ -1798,10 +1788,9 @@ class OBBViewer(OrbitViewer):
         filtered_obbs = self.all_obbs[mask]
         indices = torch.where(mask)[0]  # Get actual indices
 
-        # Update cache
-        self._cached_filtered_obbs = filtered_obbs
-        self._cached_prob_threshold = self.prob_threshold
-        self._cached_filtered_indices = indices
+        self._filtered_detections = _FilteredDetections(
+            self.all_obbs, configuration, filtered_obbs, indices
+        )
 
         return filtered_obbs, indices
 
@@ -1833,85 +1822,89 @@ class OBBViewer(OrbitViewer):
         # Fallback: should not happen
         raise RuntimeError("Must provide indices to extract embeddings from cache")
 
+    def _fusion_settings(self) -> _FusionSettings:
+        return _FusionSettings(
+            self.fusion_iou_threshold,
+            self.fusion_min_detections,
+            self.fusion_confidence_weighting,
+            self.fusion_samp_per_dim,
+            self.fusion_semantic_threshold,
+            self.fusion_enable_nms,
+            self.fusion_nms_iou_threshold,
+            self.prob_threshold,
+            self.shower_fixture_prob_threshold,
+        )
+
     def _run_fusion(self) -> None:
-        """Run fusion on all detections and build fused geometry."""
-        # Get filtered detections (uses cache)
+        """Run fusion and publish all derived views from the same result."""
+        settings = self._fusion_settings()
         filtered_obbs, filtered_indices = self._get_filtered_obbs()
+        instances = []
+        if len(filtered_obbs) > 0:
+            from utils.fuse_3d_boxes import (
+                BoundingBox3DFuser,
+                precompute_semantic_embeddings,
+            )
 
-        if len(filtered_obbs) == 0:
+            if self._semantic_embeddings is None:
+                self._semantic_embeddings = precompute_semantic_embeddings(
+                    self.all_obbs
+                )
+            semantic_embeddings = self._get_semantic_embeddings(
+                filtered_obbs, filtered_indices
+            )
+            print(
+                f"Running fusion with {len(filtered_obbs)} out of "
+                f"{self.total_detections} obbs"
+            )
+            fuser = BoundingBox3DFuser(
+                iou_threshold=settings.iou_threshold,
+                min_detections=settings.min_detections,
+                confidence_weighting=settings.confidence_weighting,
+                samp_per_dim=settings.samp_per_dim,
+                semantic_threshold=settings.semantic_threshold,
+                enable_nms=settings.enable_nms,
+                nms_iou_threshold=settings.nms_iou_threshold,
+                conf_threshold=0.0,  # Detections are already filtered.
+            )
+            instances = fuser.fuse(
+                filtered_obbs, semantic_embeddings=semantic_embeddings
+            )
+        else:
             print("No detections above threshold to fuse")
-            return
 
-        # Lazily compute embeddings if not precomputed (e.g. TrackerViewer with skip_precompute)
-        if self._semantic_embeddings is None and len(self.all_obbs) > 0:
-            from utils.fuse_3d_boxes import precompute_semantic_embeddings
+        self._build_tracked_all_geometry(instances)
+        self.tracked_all_instances = instances
+        self._refresh_fused_rgb()
+        self._last_fusion = _FusionSnapshot(settings, self.all_obbs)
+        print(f"Fusion complete: {len(instances)} instances created")
 
-            self._semantic_embeddings = precompute_semantic_embeddings(self.all_obbs)
-
-        # Get semantic embeddings from cache using indices
-        semantic_embeddings = self._get_semantic_embeddings(
-            filtered_obbs, filtered_indices
-        )
-
-        # Run fusion
-        print(
-            f"Running fusion with {len(filtered_obbs)} out of {self.total_detections} obbs"
-        )
-        print(f"  IOU threshold: {self.fusion_iou_threshold:.3f}")
-        print(f"  Min detections: {self.fusion_min_detections}")
-        print(f"  Semantic threshold: {self.fusion_semantic_threshold:.3f}")
-
-        # Create fuser with UI-controlled config
-        # NOTE: Set conf_threshold=0.0 because we already filtered via _get_filtered_obbs()
-        from utils.fuse_3d_boxes import BoundingBox3DFuser
-
-        fuser = BoundingBox3DFuser(
-            iou_threshold=self.fusion_iou_threshold,
-            min_detections=self.fusion_min_detections,
-            confidence_weighting=self.fusion_confidence_weighting,
-            samp_per_dim=self.fusion_samp_per_dim,
-            semantic_threshold=self.fusion_semantic_threshold,
-            enable_nms=self.fusion_enable_nms,
-            nms_iou_threshold=self.fusion_nms_iou_threshold,
-            conf_threshold=0.0,  # Disable internal filtering (already done by viewer)
-        )
-
-        # Run fusion on filtered detections with semantic embeddings
-        self.tracked_all_instances = fuser.fuse(
-            filtered_obbs, semantic_embeddings=semantic_embeddings
-        )
-
-        # Build fused geometry for rendering
-        self._build_tracked_all_geometry()
-
-        # Update last fusion parameters
-        self._last_fusion_iou_threshold = self.fusion_iou_threshold
-        self._last_fusion_min_detections = self.fusion_min_detections
-        self._last_fusion_confidence_weighting = self.fusion_confidence_weighting
-        self._last_fusion_samp_per_dim = self.fusion_samp_per_dim
-        self._last_fusion_semantic_threshold = self.fusion_semantic_threshold
-        self._last_fusion_enable_nms = self.fusion_enable_nms
-        self._last_fusion_nms_iou_threshold = self.fusion_nms_iou_threshold
-        self._last_fusion_prob_threshold = self.prob_threshold  # Track prob threshold
-
-        print(f"Fusion complete: {len(self.tracked_all_instances)} instances created")
-
-    def _build_tracked_all_geometry(self) -> None:
-        """Build per-instance line segment data for fused boxes."""
-        if not self.tracked_all_instances:
-            return
-        # Skip if instances are placeholders (e.g. tracker uses GPU buffers directly)
-        if not hasattr(self.tracked_all_instances[0], "obb"):
-            return
-
-        # Clear text labels, positions, and colors
+    def _clear_fused_geometry(self) -> None:
+        if self.tracked_all_instance_vao is not None:
+            self.tracked_all_instance_vao.release()
+            self.tracked_all_instance_vao = None
+        if self.tracked_all_instance_vbo is not None:
+            self.tracked_all_instance_vbo.release()
+            self.tracked_all_instance_vbo = None
+        self.tracked_all_instance_count = 0
         self.tracked_all_text_labels = []
         self.tracked_all_label_positions = []
         self.tracked_all_label_colors = []
 
+    def _build_tracked_all_geometry(self, instances: list | None = None) -> None:
+        """Build line segments and labels for one fused result."""
+        if instances is None:
+            instances = self.tracked_all_instances
+        if not instances:
+            self._clear_fused_geometry()
+            return
+        # A tracker manages its own geometry and passes placeholder instances here.
+        if not hasattr(instances[0], "obb"):
+            return
+
         # Stack all tracked-all OBBs into single tensor for batch color computation
         tracked_all_obbs_list = [
-            instance.obb for instance in self.tracked_all_instances
+            instance.obb for instance in instances
         ]
         tracked_all_obbs = torch.stack(tracked_all_obbs_list)
 
@@ -1944,7 +1937,8 @@ class OBBViewer(OrbitViewer):
         all_colors = []
         all_probs = []
 
-        for idx, instance in enumerate(self.tracked_all_instances):
+        labels, label_positions, label_colors = [], [], []
+        for idx, instance in enumerate(instances):
             obb = instance.obb
             corners = obb.bb3corners_world.cpu().numpy().squeeze()  # (8, 3)
 
@@ -1953,15 +1947,15 @@ class OBBViewer(OrbitViewer):
                 text_label = obb.reshape(1, -1).text_string()[0]
             except Exception:
                 text_label = "Unknown"
-            self.tracked_all_text_labels.append(text_label)
+            labels.append(text_label)
 
             # Compute center of the box for text placement
             box_center = corners.mean(axis=0)  # (3,)
-            self.tracked_all_label_positions.append(box_center)
+            label_positions.append(box_center)
 
             # Get color for this instance from computed colors
             color = colors[idx].cpu().numpy()
-            self.tracked_all_label_colors.append(color)
+            label_colors.append(color)
             prob = 1.0  # Always show fused boxes
 
             # Generate 12 line segments (one per edge)
@@ -1972,6 +1966,7 @@ class OBBViewer(OrbitViewer):
                 all_probs.append(prob)
 
         if not all_start_points:
+            self._clear_fused_geometry()
             return
 
         # Convert to numpy arrays
@@ -1985,33 +1980,32 @@ class OBBViewer(OrbitViewer):
             [start_points, end_points, colors, probs], axis=1
         )  # (M, 10)
 
+        vbo = self.ctx.buffer(instance_data.tobytes())
+        try:
+            vao = self.ctx.vertex_array(
+                self.line_prog,
+                [
+                    (self.quad_vbo, "2f", "in_quad_pos"),
+                    (
+                        vbo,
+                        "3f 3f 3f 1f /i",
+                        "start_pos",
+                        "end_pos",
+                        "line_color",
+                        "line_prob",
+                    ),
+                ],
+            )
+        except Exception:
+            vbo.release()
+            raise
+        self._clear_fused_geometry()
+        self.tracked_all_instance_vbo = vbo
+        self.tracked_all_instance_vao = vao
         self.tracked_all_instance_count = len(instance_data)
-        print(f"Created {self.tracked_all_instance_count} fused line segment instances")
-        print(f"Created {len(self.tracked_all_text_labels)} text labels")
-
-        # Create GPU buffers
-        if self.tracked_all_instance_vbo is not None:
-            self.tracked_all_instance_vbo.release()
-        if self.tracked_all_instance_vao is not None:
-            self.tracked_all_instance_vao.release()
-
-        self.tracked_all_instance_vbo = self.ctx.buffer(instance_data.tobytes())
-
-        # Create VAO with quad template + per-instance attributes
-        self.tracked_all_instance_vao = self.ctx.vertex_array(
-            self.line_prog,
-            [
-                (self.quad_vbo, "2f", "in_quad_pos"),  # Per-vertex (shared quad)
-                (
-                    self.tracked_all_instance_vbo,
-                    "3f 3f 3f 1f /i",
-                    "start_pos",
-                    "end_pos",
-                    "line_color",
-                    "line_prob",
-                ),  # Per-instance
-            ],
-        )
+        self.tracked_all_text_labels = labels
+        self.tracked_all_label_positions = label_positions
+        self.tracked_all_label_colors = label_colors
 
     def _build_geometry_cache(self) -> None:
         """Build and cache per-instance line segment data for instanced rendering."""
@@ -2521,10 +2515,6 @@ class OBBViewer(OrbitViewer):
         )
         if _theme_changed:
             self._apply_visual_theme()
-            if self.color_mode == COLOR_MODE_RANDOM:
-                self._build_geometry_cache()
-                if self.tracked_all_instances:
-                    self._build_tracked_all_geometry()
         imgui.pop_item_width()
 
         if show_sets_header:
@@ -2572,21 +2562,13 @@ class OBBViewer(OrbitViewer):
         """Render fusion section UI (reusable by both OBBViewer and TrackerViewer)."""
         self._section_header("Fusion")
 
-        # Check if fusion parameters are out of date
-        fusion_out_of_date = (
-            self._last_fusion_iou_threshold != self.fusion_iou_threshold
-            or self._last_fusion_min_detections != self.fusion_min_detections
-            or self._last_fusion_confidence_weighting
-            != self.fusion_confidence_weighting
-            or self._last_fusion_samp_per_dim != self.fusion_samp_per_dim
-            or self._last_fusion_semantic_threshold != self.fusion_semantic_threshold
-            or self._last_fusion_enable_nms != self.fusion_enable_nms
-            or self._last_fusion_nms_iou_threshold != self.fusion_nms_iou_threshold
-            or self._last_fusion_prob_threshold != self.prob_threshold
+        previous = self._last_fusion
+        fusion_up_to_date = (
+            previous is not None
+            and previous.source is self.all_obbs
+            and previous.settings == self._fusion_settings()
         )
-
-        fusion_has_run = self._last_fusion_iou_threshold is not None
-        fusion_up_to_date = fusion_has_run and not fusion_out_of_date
+        fusion_stale = previous is not None and not fusion_up_to_date
 
         button_width = 400
         button_height = 40
@@ -2598,7 +2580,7 @@ class OBBViewer(OrbitViewer):
             imgui.button(button_label, width=button_width, height=button_height)
             imgui.pop_style_color(3)
         else:
-            if fusion_out_of_date and fusion_has_run:
+            if fusion_stale:
                 button_label = "RUN FUSION (out of date)"
                 imgui.push_style_color(imgui.COLOR_BUTTON, 0.7, 0.15, 0.15, 1.0)
                 imgui.push_style_color(imgui.COLOR_BUTTON_HOVERED, 0.85, 0.2, 0.2, 1.0)
@@ -2607,13 +2589,7 @@ class OBBViewer(OrbitViewer):
                 button_label = "RUN FUSION"
             if imgui.button(button_label, width=button_width, height=button_height):
                 self._run_fusion()
-                if hasattr(self, "_rgb_tracked_all_cache_epoch"):
-                    self._rgb_tracked_all_cache_epoch += 1
-                    self._rgb_tracked_all_color_cache = None
-                    self._rgb_tracked_all_color_mode_cache = None
-                if hasattr(self, "_rebuild_rgb_projections"):
-                    self._rebuild_rgb_projections()
-            if fusion_out_of_date and fusion_has_run:
+            if fusion_stale:
                 imgui.pop_style_color(3)
 
         imgui.separator()
@@ -2624,7 +2600,6 @@ class OBBViewer(OrbitViewer):
         )
         if prob_changed:
             self.prob_threshold = new_prob
-            self._cached_filtered_obbs = None
         imgui.pop_item_width()
 
         imgui.push_item_width(200)
@@ -2656,14 +2631,7 @@ class OBBViewer(OrbitViewer):
             "Color Mode", self.color_mode, color_mode_names
         )
         if changed:
-            self._build_geometry_cache()
-            if self.tracked_all_instances:
-                self._build_tracked_all_geometry()
-            if hasattr(self, "_rgb_tracked_all_color_cache"):
-                self._rgb_tracked_all_color_cache = None
-                self._rgb_tracked_all_color_mode_cache = None
-            if hasattr(self, "_rebuild_rgb_projections"):
-                self._rebuild_rgb_projections()
+            self._refresh_box_colors()
 
         if self.color_mode == COLOR_MODE_PCA:
             imgui.text_colored("  PCA of text embeddings", 0.3, 1.0, 0.3)
@@ -2719,15 +2687,15 @@ class OBBViewer(OrbitViewer):
 
         imgui.separator()
         if imgui.button("Reset Defaults", width=200, height=28):
-            self.prob_threshold = self._default_prob_threshold
-            self.fusion_iou_threshold = self._default_fusion_iou_threshold
-            self.fusion_min_detections = self._default_fusion_min_detections
-            self.fusion_confidence_weighting = self._default_fusion_confidence_weighting
-            self.fusion_samp_per_dim = self._default_fusion_samp_per_dim
-            self.fusion_semantic_threshold = self._default_fusion_semantic_threshold
-            self.fusion_enable_nms = self._default_fusion_enable_nms
-            self.fusion_nms_iou_threshold = self._default_fusion_nms_iou_threshold
-            self._cached_filtered_obbs = None
+            default = self._default_fusion
+            self.prob_threshold = default.prob_threshold
+            self.fusion_iou_threshold = default.iou_threshold
+            self.fusion_min_detections = default.min_detections
+            self.fusion_confidence_weighting = default.confidence_weighting
+            self.fusion_samp_per_dim = default.samp_per_dim
+            self.fusion_semantic_threshold = default.semantic_threshold
+            self.fusion_enable_nms = default.enable_nms
+            self.fusion_nms_iou_threshold = default.nms_iou_threshold
 
     def _render_playback_controls(self) -> None:
         """Render playback controls (play/pause, frame slider, FPS)."""
@@ -2936,8 +2904,6 @@ class SequenceOBBViewer(OBBViewer):
         # RGB overlay color cache
         self._rgb_tracked_all_color_cache: Optional[np.ndarray] = None
         self._rgb_tracked_all_color_mode_cache: Optional[int] = None
-        self._rgb_tracked_all_cache_epoch = 0
-        self._rgb_tracked_all_cache_epoch_used = -1
 
         # Navigation overlays (trajectory + frustum)
         self.show_trajectory = True
@@ -3571,6 +3537,15 @@ class SequenceOBBViewer(OBBViewer):
             draw_list.add_text(sx, sy, text_col, label)
         imgui.set_window_font_scale(1.0)
 
+    def _refresh_fused_rgb(self) -> None:
+        self._rgb_tracked_all_color_cache = None
+        self._rgb_tracked_all_color_mode_cache = None
+        # Tracker placeholders are projected by the tracker, not by fusion.
+        if not self.tracked_all_instances or hasattr(
+            self.tracked_all_instances[0], "obb"
+        ):
+            self._rebuild_rgb_projections()
+
     def _rebuild_rgb_projections(self) -> None:
         """Recompute projected 3DBB overlays for current frame."""
         self._rgb_projected_raw_lines = []
@@ -3605,8 +3580,6 @@ class SequenceOBBViewer(OBBViewer):
             reuse_cached_colors = (
                 self._rgb_tracked_all_color_cache is not None
                 and self._rgb_tracked_all_color_mode_cache == self.color_mode
-                and self._rgb_tracked_all_cache_epoch_used
-                == self._rgb_tracked_all_cache_epoch
                 and len(self._rgb_tracked_all_color_cache) == len(tracked_all_obbs)
             )
             if reuse_cached_colors:
@@ -3641,9 +3614,6 @@ class SequenceOBBViewer(OBBViewer):
                     )
                 self._rgb_tracked_all_color_cache = tracked_all_colors
                 self._rgb_tracked_all_color_mode_cache = self.color_mode
-                self._rgb_tracked_all_cache_epoch_used = (
-                    self._rgb_tracked_all_cache_epoch
-                )
             tracked_all_labels = (
                 self.tracked_all_text_labels
                 if self.tracked_all_text_labels
@@ -4638,6 +4608,11 @@ class TrackerViewer(SequenceOBBViewer):
         )
 
         _startup_log(f"Loaded {P} semidense points as point cloud")
+
+    def _refresh_theme_boxes(self) -> None:
+        # Raw detections use theme colors independently of the track color mode.
+        if self.total_frames > 0:
+            self._rebuild_current_view()
 
     def _rebuild_point_vbo_color(self) -> None:
         """Rebuild the global point cloud VBO with the current sdp_color_index."""

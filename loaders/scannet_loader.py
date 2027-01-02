@@ -106,6 +106,7 @@ class ScanNetLoader(BaseLoader):
         max_frames: Optional[int] = None,
         start_frame: int = 1,
     ):
+        super().__init__()
         # Allow short scene names like "scene0000_00" → sample_data/
         scene_dir = os.path.expanduser(scene_dir)
         if not os.path.isabs(scene_dir) and not os.path.exists(scene_dir):
@@ -192,8 +193,6 @@ class ScanNetLoader(BaseLoader):
             f"ScanNetLoader: {self.scene_id}, {self.length} frames, "
             f"{len(self.scan_corners)} 3D boxes"
         )
-
-        self._init_prefetch()
 
     def _load_annotations(self, annotation_path: str):
         """Load Scan2CAD annotations and precompute scan-space box corners.

@@ -413,7 +413,7 @@ def main():
 
     boxernet = BoxerNet.load_from_checkpoint(args.ckpt, device=device)
     loader.resize = boxernet.hw
-    # Re-trigger prefetch so the first frame uses the correct resize.
+    # Start prefetching after the model supplies the required resize.
     loader._init_prefetch()
     print(f"==> Will resize images to {loader.resize}x{loader.resize} for boxernet")
     _dbg("boxernet")
