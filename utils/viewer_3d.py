@@ -4610,7 +4610,8 @@ class TrackerViewer(SequenceOBBViewer):
         _startup_log(f"Loaded {P} semidense points as point cloud")
 
     def _refresh_theme_boxes(self) -> None:
-        if self.track_color_mode == 4 and self.total_frames > 0:
+        # Raw detections use theme colors independently of the track color mode.
+        if self.total_frames > 0:
             self._rebuild_current_view()
 
     def _rebuild_point_vbo_color(self) -> None:

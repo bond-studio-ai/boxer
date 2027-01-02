@@ -130,10 +130,11 @@ def test_random_palette_refreshes_once_in_each_theme(fusion_viewer):
     ]
 
 
-def test_tracker_theme_rebuilds_the_tracker_in_both_directions():
+@pytest.mark.parametrize("track_color_mode", range(5))
+def test_tracker_theme_rebuilds_the_tracker_in_both_directions(track_color_mode):
     viewer = viewer_3d.TrackerViewer.__new__(viewer_3d.TrackerViewer)
     viewer.total_frames = 1
-    viewer.track_color_mode = 4
+    viewer.track_color_mode = track_color_mode
     refresh = []
     viewer._rebuild_current_view = lambda: refresh.append(viewer.bg_color_index)
     for theme in (1, 0):
