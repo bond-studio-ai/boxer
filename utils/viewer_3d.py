@@ -21,6 +21,7 @@ Usage:
 """
 
 import platform
+from enum import Enum, auto
 
 # --- macOS activation policy fix (MUST be done before any window code) ---
 if platform.system() == "Darwin":
@@ -471,7 +472,6 @@ import hashlib
 import os
 import re
 import sys
-import tempfile
 import time as time_module
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
@@ -497,7 +497,7 @@ from utils.tw.camera import CameraTW
 from utils.tw.obb import BB3D_LINE_ORDERS, ObbTW
 from utils.tw.pose import PoseTW
 from utils.tw.tensor_utils import find_nearest2
-from utils.video import make_mp4
+from utils.viewer_recording import _TrackerRecorder  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Shared viewer utilities (formerly view_boxer.py)
@@ -2393,14 +2393,16 @@ class OBBViewer(OrbitViewer):
             )
             draw_list.add_text(text_x, text_y, text_col, display_text)
 
-    def render_3d(self, time: float, frame_time: float) -> None:
-        """Render all OBBs using instanced quad rendering for thick lines."""
-        # Playback auto-advance
+    def _advance_playback(self) -> None:
         if self.is_playing and self.total_frames > 0:
             now = time_module.time()
             if now - self._last_step_time >= 1.0 / max(self.playback_fps, 0.1):
                 self._last_step_time = now
                 self._step_forward()
+
+    def render_3d(self, time: float, frame_time: float) -> None:
+        """Render all OBBs using instanced quad rendering for thick lines."""
+        self._advance_playback()
 
         full_w, h = self.wnd.size
 
@@ -3893,6 +3895,24 @@ class SequenceOBBViewer(OBBViewer):
         imgui.pop_item_width()
 
 
+class _TrackerPlayback(Enum):
+    PAUSED = auto()
+    PLAYING = auto()
+    RECOMPUTING = auto()
+
+
+@dataclass(frozen=True)
+class _PendingTrackerSeek:
+    target: int
+    changed_at: float
+
+
+@dataclass(frozen=True)
+class _PendingTrackerParameters:
+    values: tuple
+    changed_at: float
+
+
 class TrackerViewer(SequenceOBBViewer):
     """Online 3D bounding box tracker visualization.
 
@@ -3962,7 +3982,7 @@ class TrackerViewer(SequenceOBBViewer):
 
         # Playback state
         self.current_frame_idx = 0
-        self.is_playing = False
+        self._playback = _TrackerPlayback.PAUSED
         self.freeze_tracker = freeze_tracker
         self.playback_fps = _infer_fps_from_timestamps_ns(
             np.array(self.sorted_timestamps, dtype=np.int64),
@@ -3973,12 +3993,8 @@ class TrackerViewer(SequenceOBBViewer):
         # Confidence thresholds (tracker mode)
         self.raw_conf_threshold = 0.55  # incoming per-frame detections
 
-        # Recording state
-        self._recording = False
-        self._record_dir: Optional[str] = None
-        self._record_frame_idx = 0
-        self._record_last_playback_frame: int = -1
-        self._autorecord = autorecord
+        self._recorder = _TrackerRecorder(autorecord)
+        self._rendered_frame_idx = 0
         # 0 => auto-detect from RGB timeline after loader context is available.
         self._record_fps = float(record_fps) if record_fps > 0 else 0.0
 
@@ -4258,9 +4274,8 @@ class TrackerViewer(SequenceOBBViewer):
 
         # Track parameter snapshot for staleness detection
         self._cached_params_snapshot = self._get_params_snapshot()
-        self._params_dirty_time: Optional[float] = None
-        self._seek_dirty_time: Optional[float] = None
-        self._seek_target_frame: int = 0
+        self._pending_params: _PendingTrackerParameters | None = None
+        self._pending_seek: _PendingTrackerSeek | None = None
 
         # Get initial OBBs: all frames when frozen (fuse mode), first frame otherwise
         self._all_frames_obbs = None  # cached stacked OBBs for fuse mode
@@ -5696,10 +5711,7 @@ class TrackerViewer(SequenceOBBViewer):
         # Intercept ESC to pause instead of quitting
         if key == self.wnd.keys.ESCAPE:
             if action == self.wnd.keys.ACTION_PRESS:
-                self.is_playing = False
-                if self.follow_view:
-                    self._snap_orbit_from_follow()
-                    self.follow_view = False
+                self._pause_playback()
             return
 
         # Only act on key press (not release)
@@ -5730,16 +5742,10 @@ class TrackerViewer(SequenceOBBViewer):
                     self.follow_view = False
                 self._last_step_time = time_module.time()
             elif key == self.wnd.keys.RIGHT:
-                self.is_playing = False
-                if self.follow_view:
-                    self._snap_orbit_from_follow()
-                    self.follow_view = False
+                self._pause_playback()
                 self._step_forward()
             elif key == self.wnd.keys.LEFT:
-                self.is_playing = False
-                if self.follow_view:
-                    self._snap_orbit_from_follow()
-                    self.follow_view = False
+                self._pause_playback()
                 if self.current_frame_idx > 0:
                     self._step_to_frame(self.current_frame_idx - 1)
             return
@@ -5747,20 +5753,80 @@ class TrackerViewer(SequenceOBBViewer):
         # Delegate all non-playback keys to parent handling
         super().on_key_event(key, action, modifiers)
 
-    def render_3d(self, time: float, frame_time: float) -> None:
-        """Render with auto-advance when playing."""
-        # Nothing to render frame-wise when there are no detections.
+    @property
+    def is_playing(self) -> bool:
+        return self._playback is _TrackerPlayback.PLAYING
+
+    @is_playing.setter
+    def is_playing(self, playing: bool) -> None:
+        self._playback = (
+            _TrackerPlayback.PLAYING if playing else _TrackerPlayback.PAUSED
+        )
+
+    def _pause_playback(self) -> None:
+        self.is_playing = False
+        if self.follow_view:
+            self._snap_orbit_from_follow()
+            self.follow_view = False
+
+    def _observe_tracker_params(self) -> None:
+        values = self._get_params_snapshot()
+        if values == self._cached_params_snapshot:
+            self._pending_params = None
+        elif self._pending_params is None or self._pending_params.values != values:
+            self._pending_params = _PendingTrackerParameters(values, time_module.time())
+
+    def _apply_pending_tracker_changes(self, now: float) -> None:
+        params = self._pending_params
+        if params is not None and now - params.changed_at >= 0.3:
+            target = self.current_frame_idx
+            resume = self._playback
+            self._playback = _TrackerPlayback.RECOMPUTING
+            try:
+                self._reset_tracker()
+                self._step_to_frame(target)
+                self._cached_params_snapshot = params.values
+                self._pending_params = None
+            finally:
+                self._playback = resume
+
+        seek = self._pending_seek
+        if seek is not None and now - seek.changed_at >= 0.3:
+            self._step_to_frame(seek.target)
+            self._pending_seek = None
+
+    def _advance_playback(self) -> None:
+        # Called once by OBBViewer before it draws the scene.
         if self.total_frames == 0:
             self.is_playing = False
-            return super().render_3d(time, frame_time)
+            return
 
-        # Autorecord: start recording and playing on first render
-        if self._autorecord and not self._recording and self.current_frame_idx == 0:
-            self._start_recording()
+        if self._recorder.start_if_armed(self.current_frame_idx):
             self.is_playing = True
             self._last_step_time = time_module.time()
-            print("[REC] Autorecord armed: will stop + write video at sequence end")
-        # Update FPS counter
+
+        self._apply_pending_tracker_changes(time_module.time())
+        if not self.is_playing:
+            return
+
+        if self.current_frame_idx < self.total_frames - 1:
+            now = time_module.time()
+            if (
+                not self._recorder.awaiting_capture(self.current_frame_idx)
+                and now - self._last_step_time >= 1.0 / self.playback_fps
+            ):
+                self._last_step_time = now
+                self._step_forward()
+
+        if self.current_frame_idx == self.total_frames - 1:
+            self._pause_playback()
+            self._recorder.reached_playback_end(self.current_frame_idx)
+
+    def render_3d(self, time: float, frame_time: float) -> None:
+        """Render the tracker scene after advancing playback."""
+        if self.total_frames == 0:
+            return super().render_3d(time, frame_time)
+
         self._fps_frame_count += 1
         now = time_module.time()
         elapsed = now - self._fps_last_time
@@ -5769,46 +5835,9 @@ class TrackerViewer(SequenceOBBViewer):
             self._fps_frame_count = 0
             self._fps_last_time = now
 
-        # Deferred auto-apply: wait 0.3s after last param change before replaying
-        if self._params_dirty_time is not None:
-            if now - self._params_dirty_time >= 0.3:
-                self._params_dirty_time = None
-                was_playing = self.is_playing
-                self.is_playing = False
-                target = self.current_frame_idx
-                self._reset_tracker()
-                self._step_to_frame(target)
-                self.is_playing = was_playing
-
-        # Deferred frame seek: wait 0.3s after last slider drag before stepping
-        if self._seek_dirty_time is not None:
-            if now - self._seek_dirty_time >= 0.3:
-                target = self._seek_target_frame
-                self._seek_dirty_time = None
-                self._step_to_frame(target)
-
-        # Auto-advance when playing
-        if self.is_playing and self.current_frame_idx < self.total_frames - 1:
-            current_time = time_module.time()
-            if current_time - self._last_step_time >= 1.0 / self.playback_fps:
-                self._last_step_time = current_time
-                self._step_forward()
-
-        # Auto-stop at end
-        if self.is_playing and self.current_frame_idx >= self.total_frames - 1:
-            self.is_playing = False
-            if self.follow_view:
-                self._snap_orbit_from_follow()
-                self.follow_view = False
-            if self._autorecord and self._recording:
-                print(
-                    "[REC] Reached final frame; stopping recording and encoding video..."
-                )
-                self._stop_recording()
-                self.wnd.close()
-
-        # Delegate to parent for main render pass (raw + tracked + RGB split)
+        # Parent renders the scene and advances playback before drawing.
         super().render_3d(time, frame_time)
+        self._rendered_frame_idx = self.current_frame_idx
 
         # Reuse parent MVP/viewport for additional tracker overlays
         mvp = self._last_render_mvp
@@ -5961,66 +5990,45 @@ class TrackerViewer(SequenceOBBViewer):
             draw_list.add_text(text_x, text_y, text_col, display_text)
 
     def on_render(self, time: float, frame_time: float) -> None:
-        """Override to capture frames for recording after compositing."""
+        """Capture only after the scene and UI have both been drawn."""
         super().on_render(time, frame_time)
-        if self._recording and self._record_dir is not None:
-            if self.current_frame_idx == self._record_last_playback_frame:
-                return
-            self._record_last_playback_frame = self.current_frame_idx
-            t0 = time_module.time()
-            w, h = self.wnd.size
-            x0 = 450  # skip UI panel
-            capture_w = w - x0
-            if capture_w > 0:
-                data = self.ctx.screen.read(
-                    viewport=(x0, 0, capture_w, h), components=3
-                )
-                img = np.frombuffer(data, dtype=np.uint8).reshape(h, capture_w, 3)
-                img = np.flipud(img)  # OpenGL origin is bottom-left
-                img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-                img = cv2.resize(img, (capture_w // 2, h // 2))
-                path = os.path.join(
-                    self._record_dir, f"image_{self._record_frame_idx:05d}.png"
-                )
-                cv2.imwrite(path, img)
-                self._record_frame_idx += 1
-            # Exclude recording time from FPS measurement
+        # An immediate UI step can update the RGB panel before the 3D scene.
+        if (
+            not self._recorder.active
+            or self._rendered_frame_idx != self.current_frame_idx
+        ):
+            return
+
+        t0 = time_module.time()
+        try:
+            finished = self._recorder.capture(
+                self._rendered_frame_idx, self._write_recording_frame
+            )
+        finally:
+            # Exclude framebuffer readback and PNG writes from the FPS measurement.
             self._fps_last_time += time_module.time() - t0
 
-    def _start_recording(self) -> None:
-        self._record_dir = tempfile.mkdtemp(prefix="viz_tracker_rec_")
-        self._record_frame_idx = 0
-        self._record_last_playback_frame = -1
-        self._recording = True
-        print(f"[REC] Recording started — frames -> {self._record_dir}")
+        if finished:
+            print("[REC] Reached final frame; stopping recording and encoding video...")
+            try:
+                self._recorder.stop(self._seq_name, self._record_fps)
+            finally:
+                self.wnd.close()
 
-    def _stop_recording(self) -> None:
-        self._recording = False
-        if self._record_dir is None:
-            return
-        n = self._record_frame_idx
-        print(f"[REC] Recording stopped — {n} frames captured")
-        if n > 0:
-            output_dir = os.path.expanduser("~/Desktop")
-            base_name = f"viz_tracker_{self._seq_name}"
-            output_name = f"{base_name}.mp4"
-            out_path = os.path.join(output_dir, output_name)
-            suffix = 1
-            while os.path.exists(out_path):
-                output_name = f"{base_name}_{suffix}.mp4"
-                out_path = os.path.join(output_dir, output_name)
-                suffix += 1
-            mp4_path = make_mp4(
-                self._record_dir,
-                framerate=int(self._record_fps),
-                output_dir=output_dir,
-                output_name=output_name,
-                crf=14,
-                preset="slow",
-            )
-            print(f"[REC] Video saved to {mp4_path}")
-        self._record_dir = None
-        self._record_frame_idx = 0
+    def _write_recording_frame(self, path: str) -> bool:
+        w, h = self.wnd.size
+        x0 = 450  # skip UI panel
+        capture_w = w - x0
+        if capture_w < 2 or h < 2:
+            return False
+        data = self.ctx.screen.read(viewport=(x0, 0, capture_w, h), components=3)
+        img = np.frombuffer(data, dtype=np.uint8).reshape(h, capture_w, 3)
+        img = np.flipud(img)  # OpenGL origin is bottom-left
+        img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        img = cv2.resize(img, (capture_w // 2, h // 2))
+        if not cv2.imwrite(path, img):
+            raise OSError(f"[REC] Could not write frame to {path}")
+        return True
 
     def render_ui(self) -> None:
         """Render tracker-specific UI panel."""
@@ -6053,46 +6061,33 @@ class TrackerViewer(SequenceOBBViewer):
             self._last_step_time = time_module.time()
         imgui.same_line()
         if imgui.button("<", width=30, height=28):
-            self.is_playing = False
-            if self.follow_view:
-                self._snap_orbit_from_follow()
-                self.follow_view = False
+            self._pause_playback()
             if self.current_frame_idx > 0:
                 self._step_to_frame(self.current_frame_idx - 1)
         imgui.same_line()
         if imgui.button(">", width=30, height=28):
-            self.is_playing = False
-            if self.follow_view:
-                self._snap_orbit_from_follow()
-                self.follow_view = False
+            self._pause_playback()
             self._step_forward()
         imgui.same_line()
         if imgui.button("Reset", width=90, height=28):
-            self.is_playing = False
-            if self.follow_view:
-                self._snap_orbit_from_follow()
-                self.follow_view = False
-            self._seek_dirty_time = None
-            self._params_dirty_time = None
+            self._pause_playback()
+            self._pending_seek = None
+            self._pending_params = None
             self._reset_tracker()
             self._step_to_frame(0)
 
         imgui.push_item_width(300)
         changed, new_frame = imgui.slider_int(
             "Frame",
-            self._seek_target_frame
-            if self._seek_dirty_time is not None
+            self._pending_seek.target
+            if self._pending_seek is not None
             else self.current_frame_idx,
             0,
             max(0, self.total_frames - 1),
         )
         if changed:
-            self.is_playing = False
-            if self.follow_view:
-                self._snap_orbit_from_follow()
-                self.follow_view = False
-            self._seek_target_frame = new_frame
-            self._seek_dirty_time = time_module.time()
+            self._pause_playback()
+            self._pending_seek = _PendingTrackerSeek(new_frame, time_module.time())
         imgui.pop_item_width()
 
         imgui.push_item_width(200)
@@ -6100,13 +6095,13 @@ class TrackerViewer(SequenceOBBViewer):
             "Playback FPS", self.playback_fps, 0.5, 60.0
         )
         imgui.pop_item_width()
-        if not self._recording:
+        if not self._recorder.active:
             if imgui.button("Record", width=90, height=28):
-                self._start_recording()
+                self._recorder.start_manual()
         else:
             imgui.push_style_color(imgui.COLOR_BUTTON, 0.8, 0.1, 0.1, 1.0)
             if imgui.button("Stop Rec", width=90, height=28):
-                self._stop_recording()
+                self._recorder.stop(self._seq_name, self._record_fps)
             imgui.pop_style_color()
         imgui.same_line()
         if imgui.button("Focus on Scene"):
@@ -6137,7 +6132,6 @@ class TrackerViewer(SequenceOBBViewer):
             self._rebuild_current_view()
         if raw_det_changed:
             self.prob_threshold = self.raw_conf_threshold
-            self._params_dirty_time = time_module.time()
 
         _changed, self.tracker_max_missed = imgui.slider_int(
             "Max Missed", self.tracker_max_missed, 1, 120
@@ -6166,9 +6160,7 @@ class TrackerViewer(SequenceOBBViewer):
 
         imgui.pop_item_width()
 
-        # Mark params dirty when changed (deferred apply in render_3d)
-        if self._get_params_snapshot() != self._cached_params_snapshot:
-            self._params_dirty_time = time_module.time()
+        self._observe_tracker_params()
 
         # === Visualization Controls ===
         self._section_header("Visualization")
@@ -6262,7 +6254,7 @@ class TrackerViewer(SequenceOBBViewer):
         imgui.end()
 
         # === Statistics overlay (bottom-left of 3D viewport) ===
-        if not self._teaser and not self._recording:
+        if not self._teaser and not self._recorder.active:
             stats_x = 455
             stats_y = h - 130
             imgui.set_next_window_position(stats_x, stats_y, imgui.ONCE)
