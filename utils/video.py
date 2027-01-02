@@ -4,6 +4,7 @@
 
 # pyre-unsafe
 import os
+import shlex
 import shutil
 import subprocess
 
@@ -41,8 +42,8 @@ def find_ffmpeg(home, ffmpeg_binary=None):
     options = [
         "/usr/bin/ffmpeg",  # Better version on AWS than conda
         "ffmpeg",  # Normal installation will have this in the path (e.g. local machine)
-        "/usr/local/fbprojects/fb-motion2/ffmpeg/bin/ffmpeg",  # OD comes with it pre-installed here.
-        "/usr/local/fbprojects/ffmpeg-ref/ffmpeg/bin/ffmpeg",  # Some OD comes with this path.
+        "/usr/local/fbprojects/fb-motion2/ffmpeg/bin/ffmpeg",
+        "/usr/local/fbprojects/ffmpeg-ref/ffmpeg/bin/ffmpeg",
         "%s/ffmpeg/ffmpeg/bin/ffmpeg" % home,
     ]  # Devserver README instruction location.
     if ffmpeg_binary is None:
@@ -55,7 +56,8 @@ def find_ffmpeg(home, ffmpeg_binary=None):
 
     if ffmpeg_binary is None:
         raise IOError(
-            "Cannot auto find ffmpeg binary, please see the README for installation help"
+            "Cannot auto find ffmpeg binary, please see the README for "
+            "installation help"
         )
     return ffmpeg_binary
 
@@ -87,21 +89,66 @@ def make_mp4(
     preset="slow",
 ) -> str:
     """Create a mp4 from a directory of images. Output to the input_dir by default."""
+    return _make_mp4(
+        input_dir,
+        framerate,
+        output_dir=output_dir,
+        output_name=output_name,
+        crf=crf,
+        preset=preset,
+        ffmpeg_binary=ffmpeg_binary,
+        image_glob=image_glob,
+        check=False,
+    )
+
+
+def _make_mp4(
+    input_dir,
+    framerate,
+    *,
+    output_dir,
+    output_name,
+    crf,
+    preset,
+    check: bool,
+    ffmpeg_binary=None,
+    image_glob="image*.png",
+) -> str:
     ffmpeg_binary = find_ffmpeg(os.path.expanduser("~"), ffmpeg_binary)
     if output_dir is None:
         output_dir = input_dir
     mp4_path = os.path.join(output_dir, output_name)
     video_codec = get_video_codec()
-    cmd = (
-        f"{ffmpeg_binary} -hide_banner -loglevel error -y "
-        f"-framerate {framerate} -pattern_type glob "
-        f"-i '{input_dir}/{image_glob}' "
-        f"-vf 'scale=trunc(iw/2)*2:trunc(ih/2)*2' "
-        f"-c:v {video_codec} -preset {preset} -crf {crf} "
-        f"-profile:v high -level 4.1 "
-        f"-pix_fmt yuv420p -movflags +faststart "
-        f"{mp4_path}"
-    )
-    print(cmd)
-    subprocess.run(cmd, shell=True)
+    cmd = [
+        os.fspath(ffmpeg_binary),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-framerate",
+        str(framerate),
+        "-pattern_type",
+        "glob",
+        "-i",
+        os.path.join(input_dir, image_glob),
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v",
+        video_codec,
+        "-preset",
+        preset,
+        "-crf",
+        str(crf),
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        mp4_path,
+    ]
+    print(shlex.join(cmd))
+    subprocess.run(cmd, check=check)
     return mp4_path
